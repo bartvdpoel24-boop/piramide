@@ -2,15 +2,16 @@ import { useEffect, useState } from "react";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { GROK_PROVIDERS, signIn } from "@/lib/auth/client";
 import { useCurrentUserState } from "@/lib/auth/use-current-user";
-import { homeFeed, joinLadder, listMyLadders, previewInvite } from "@/lib/pyramid/api";
-import { challengeWhen, fmtWhen, matchSummary } from "@/lib/pyramid/format";
-import { currentMonthLabel, monthWinShare, type StatRow } from "@/lib/pyramid/stats";
-import { useDemoStore } from "@/lib/pyramid/demo-store";
+import { homeFeed, joinAsGuest, joinLadder, listMyLadders, previewInvite } from "@/lib/pyramid/api";
+import { readGuestTokens, rememberGuestToken, useHasGuest } from "@/lib/pyramid/guest";
+import { fmtDay, fmtWhen, matchSummary } from "@/lib/pyramid/format";
+import { currentMonthLabel, type StatRow } from "@/lib/pyramid/stats";
 import { setBoot } from "@/lib/pyramid/boot";
-import type { HomeChallenge, HomeMatch, InvitePreview, LadderSummary } from "@/lib/pyramid/types";
+import type { HomeChallenge, HomeMatch, HomeSignup, InvitePreview, LadderSummary } from "@/lib/pyramid/types";
 import { WinPie } from "./stats-panel";
 import { RackMark } from "./mark";
 import { Shell } from "./shell";
+import { openStatistics } from "./menu";
 
 function errorText(error: unknown) {
   if (error instanceof Error && error.message) return error.message;
@@ -24,11 +25,17 @@ export function Lobby() {
 
 function LobbyBody() {
   const { user, isPending } = useCurrentUserState();
+  const guest = useHasGuest();
+  const [checked, setChecked] = useState(false);
 
   useEffect(() => {
-    if (isPending || user) return;
+    setChecked(true);
+  }, []);
+
+  useEffect(() => {
+    if (isPending || !checked || user || guest) return;
     setBoot({ progress: 100, ready: true });
-  }, [isPending, user]);
+  }, [checked, guest, isPending, user]);
   return (
     <Shell>
       <header className="mb-8 flex items-center justify-between gap-3">
@@ -39,52 +46,24 @@ function LobbyBody() {
             <p className="font-display text-2xl italic leading-none">Piramide</p>
           </div>
         </div>
-        {isPending ? <div className="h-8 w-24 animate-pulse rounded-full bg-baize" /> : null}
+        {isPending || !checked ? <div className="h-8 w-24 animate-pulse rounded-full bg-baize" /> : null}
       </header>
 
-      {isPending ? <div className="panel h-40 animate-pulse" /> : user ? <SignedIn /> : <SignedOut />}
+      {isPending || !checked ? <div className="panel h-40 animate-pulse" /> : user || guest ? <SignedIn guest={!user} /> : <SignedOut />}
     </Shell>
-  );
-}
-
-function DemoActivity() {
-  const players = useDemoStore((state) => state.players);
-  const challenges = useDemoStore((state) => state.challenges);
-  const matches = useDemoStore((state) => state.matches);
-  const name = (id: string) => players.find((player) => player.id === id)?.name ?? "Onbekend";
-  const open = challenges.filter((item) => item.status === "open" || item.status === "accepted");
-  return (
-    <ActivityBoard
-      monthWins={monthWinShare(matches)}
-      challenges={open.map((item) => ({
-        id: item.id,
-        ladderId: null,
-        title:
-          item.kind === "friendly"
-            ? `${name(item.challengerId)} nodigt ${name(item.defenderId)} uit om vrij te spelen`
-            : item.kind === "invite"
-              ? `${name(item.challengerId)} nodigt ${name(item.defenderId)} uit`
-              : `${name(item.challengerId)} daagt ${name(item.defenderId)} uit`,
-        detail: `${item.status === "accepted" ? "afgesproken" : "open"} · ${challengeWhen(item)}`,
-      }))}
-      matches={matches.slice(0, 4).map((item) => ({
-        id: item.id,
-        ladderId: null,
-        title: matchSummary(item),
-        detail: fmtWhen(item.playedAt),
-      }))}
-    />
   );
 }
 
 function ActivityBoard({
   challenges,
   matches,
+  signups,
   monthWins,
   loading = false,
 }: {
   challenges: { id: string; ladderId: string | null; title: string; detail: string }[];
   matches: { id: string; ladderId: string | null; title: string; detail: string }[];
+  signups: { id: string; ladderId: string | null; title: string; detail: string }[];
   monthWins: StatRow[];
   loading?: boolean;
 }) {
@@ -94,6 +73,37 @@ function ActivityBoard({
       <section className="flex flex-col gap-2">
         <h2 className="font-display text-2xl italic">Winsten in {currentMonthLabel()}</h2>
         <WinPie rows={monthWins} empty="Deze maand nog geen winst." />
+        <button
+          type="button"
+          className="self-start text-sm text-ivory underline decoration-brass underline-offset-2"
+          onClick={() => openStatistics()}
+        >
+          Naar de statistieken
+        </button>
+      </section>
+      <section className="flex flex-col gap-2">
+        <h2 className="font-display text-2xl italic">Nieuw aangemeld</h2>
+        {signups.length === 0 ? (
+          <p className="panel p-4 text-sm text-ivory-dim">Nog geen nieuwe aanmeldingen.</p>
+        ) : (
+          <ul className="flex flex-col gap-2">
+            {signups.map((item) => (
+              <li key={item.id}>
+                {item.ladderId ? (
+                  <Link to="/ladder/$id" params={{ id: item.ladderId }} className="panel block p-4">
+                    <span className="font-display block text-xl italic">{item.title}</span>
+                    <span className="text-sm text-ivory-dim">{item.detail}</span>
+                  </Link>
+                ) : (
+                  <div className="panel p-4">
+                    <span className="font-display block text-xl italic">{item.title}</span>
+                    <span className="text-sm text-ivory-dim">{item.detail}</span>
+                  </div>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
       </section>
       <section className="flex flex-col gap-2">
         <h2 className="font-display text-2xl italic">Uitdagingen</h2>
@@ -148,27 +158,32 @@ function ActivityBoard({
 }
 
 function SignedOut() {
+  const navigate = useNavigate();
   return (
     <div className="flex flex-col gap-6">
-      <DemoActivity />
+      <section className="flex flex-col gap-3">
+        <h2 className="font-display text-3xl italic">Meedoen zonder account</h2>
+        <p className="text-sm text-ivory-dim">
+          Vul de code in en kies je briefje. Je speelt meteen mee op dit apparaat. Een Google-account is niet nodig.
+        </p>
+        <JoinForm asGuest onJoined={(id) => void navigate({ to: "/ladder/$id", params: { id } })} />
+      </section>
       <div className="grid gap-3 sm:grid-cols-2">
-      <Link to="/demo" className="panel flex flex-col gap-3 p-5">
-        <span className="text-xs font-semibold tracking-widest text-brass uppercase">Zonder account</span>
-        <span className="font-display text-3xl italic">Speel de demo</span>
-        <span className="text-sm text-ivory-dim">
-          De namen van de muur, inclusief uitdagen en uitslagen. Blijft op dit apparaat.
-        </span>
-        <span className="btn btn-brass mt-2 self-start">Naar de demo</span>
-      </Link>
-      <div className="panel flex flex-col gap-3 p-5">
-        <span className="text-xs font-semibold tracking-widest text-brass uppercase">Met het team</span>
-        <span className="font-display text-3xl italic">Echte ladder</span>
-        <span className="text-sm text-ivory-dim">
-          Log in met Google. Maak een piramide, deel de code, en houd partijen bij.
-        </span>
-        <SignInButtons />
+        <Link to="/demo" className="panel flex flex-col gap-3 p-5">
+          <span className="text-xs font-semibold tracking-widest text-brass uppercase">Oefenen</span>
+          <span className="font-display text-3xl italic">Speel de demo</span>
+          <span className="text-sm text-ivory-dim">De namen van de muur, op dit apparaat.</span>
+          <span className="btn btn-ghost mt-2 self-start">Naar de demo</span>
+        </Link>
+        <div className="panel flex flex-col gap-3 p-5">
+          <span className="text-xs font-semibold tracking-widest text-brass uppercase">Een piramide maken</span>
+          <span className="font-display text-3xl italic">Met Google</span>
+          <span className="text-sm text-ivory-dim">
+            Alleen om een piramide te starten of hem ook op een andere telefoon te openen.
+          </span>
+          <SignInButtons />
+        </div>
       </div>
-    </div>
     </div>
   );
 }
@@ -201,14 +216,14 @@ export function SignInButtons({ callback = "/" }: { callback?: string }) {
   );
 }
 
-function SignedIn() {
+function SignedIn({ guest = false }: { guest?: boolean }) {
   const navigate = useNavigate();
   const [ladders, setLadders] = useState<LadderSummary[] | null>(null);
   const [canJoin, setCanJoin] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [mode, setMode] = useState<"join" | null>(null);
 
-  const [feed, setFeed] = useState<{ challenges: HomeChallenge[]; matches: HomeMatch[]; monthWins: StatRow[] } | null>(null);
+  const [feed, setFeed] = useState<{ challenges: HomeChallenge[]; matches: HomeMatch[]; signups: HomeSignup[]; monthWins: StatRow[] } | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -254,6 +269,12 @@ function SignedIn() {
       <ActivityBoard
         loading={feed == null && !error}
         monthWins={feed?.monthWins ?? []}
+        signups={(feed?.signups ?? []).map((item) => ({
+          id: item.id,
+          ladderId: item.ladderId,
+          title: item.name,
+          detail: `${item.ladderName} · ${fmtDay(item.joinedAt)}`,
+        }))}
         challenges={(feed?.challenges ?? []).map((item) => ({
           id: item.id,
           ladderId: item.ladderId,
@@ -288,6 +309,14 @@ function SignedIn() {
           detail: `${item.ladderName} · ${fmtWhen(item.playedAt)}`,
         }))}
       />
+      {guest ? (
+        <div className="panel flex flex-col gap-3 p-4">
+          <p className="text-sm text-ivory-dim">
+            Je speelt op dit apparaat, zonder account. Log in met Google als je deze piramide ook op een andere telefoon wilt.
+          </p>
+          <SignInButtons />
+        </div>
+      ) : null}
       {canJoin ? (
         <div className="flex flex-wrap gap-2">
           <button type="button" className="btn btn-ghost" onClick={() => setMode(mode === "join" ? null : "join")}>
@@ -334,10 +363,12 @@ export function JoinForm({
   onJoined,
   initialCode = "",
   locked = false,
+  asGuest = false,
 }: {
   onJoined: (id: string) => void;
   initialCode?: string;
   locked?: boolean;
+  asGuest?: boolean;
 }) {
   const [code, setCode] = useState(initialCode);
   const [preview, setPreview] = useState<InvitePreview | null>(null);
@@ -397,13 +428,26 @@ export function JoinForm({
             });
           return;
         }
-        joinLadder({
-          data: {
-            code,
-            playerId: playerId === "new" ? null : playerId,
-            name: playerId === "new" ? name : "",
-          },
-        })
+        const join = asGuest
+          ? joinAsGuest({
+              data: {
+                code,
+                playerId: playerId === "new" ? null : playerId,
+                name: playerId === "new" ? name : "",
+                token: readGuestTokens()[0] ?? "",
+              },
+            }).then((result) => {
+              rememberGuestToken(result.token);
+              return result;
+            })
+          : joinLadder({
+              data: {
+                code,
+                playerId: playerId === "new" ? null : playerId,
+                name: playerId === "new" ? name : "",
+              },
+            });
+        join
           .then((result) => onJoined(result.id))
           .catch((reason: unknown) => {
             setError(errorText(reason));

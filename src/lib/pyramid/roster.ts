@@ -1,4 +1,4 @@
-import type { Challenge, Match, NoteColor, Player, Slot } from "./types";
+import type { Challenge, Match, NoteColor, Player, Slot, Tournament } from "./types";
 
 export const WALL: { id: string; name: string; note: NoteColor }[] = [
   { id: "p-tim", name: "Tim", note: "sky" },
@@ -38,6 +38,16 @@ export function withDemoSignups(players: Player[]): Player[] {
   );
 }
 
+const RECENT_DEMO = ["p-paul", "p-nico", "p-ton"];
+
+export function demoJoinedAt(id: string, index: number) {
+  const date = new Date();
+  date.setHours(18, 0, 0, 0);
+  const recent = RECENT_DEMO.indexOf(id);
+  date.setDate(date.getDate() - (recent >= 0 ? [1, 3, 6][recent]! : 40 + index));
+  return date.toISOString();
+}
+
 function slot(day: number, startHour: number, endHour: number, endMin = 0): Slot {
   return { day, startMin: startHour * 60, endMin: endHour * 60 + endMin };
 }
@@ -60,6 +70,10 @@ export function wallPlayers(): Player[] {
     userId: DEMO_JOINED.has(person.id) ? `demo:${person.id}` : null,
     email: "",
     availability: availability.get(person.id) ?? [],
+    anonymous: false,
+    anonymousResults: false,
+    anonNo: index + 1,
+    joinedAt: demoJoinedAt(person.id, index),
   }));
 }
 
@@ -67,6 +81,7 @@ export type DemoState = {
   players: Player[];
   challenges: Challenge[];
   matches: Match[];
+  tournaments: Tournament[];
   personaId: string;
 };
 
@@ -95,6 +110,7 @@ export function freshDemo(): DemoState {
     players: wallPlayers(),
     challenges: [],
     matches: [match],
+    tournaments: [],
     personaId: "p-bart",
   };
 }

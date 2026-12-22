@@ -29,6 +29,10 @@ export type Player = {
   email?: string;
   availability: Slot[];
   active?: boolean;
+  anonymous?: boolean;
+  anonymousResults?: boolean;
+  anonNo?: number;
+  joinedAt?: string;
 };
 
 export type ChallengeStatus = "open" | "accepted" | "declined" | "played" | "cancelled" | "expired";
@@ -73,7 +77,15 @@ export type Match = {
   recordedBy?: string | null;
   note: string;
   challengeId: string | null;
+  tournamentId?: string | null;
   sides?: MatchSide[];
+};
+
+export type Tournament = {
+  id: string;
+  name: string;
+  playerIds: string[];
+  createdAt: string;
 };
 
 export type LadderSnapshot = {
@@ -86,6 +98,7 @@ export type LadderSnapshot = {
   players: Player[];
   challenges: Challenge[];
   matches: Match[];
+  tournaments: Tournament[];
 };
 
 export type LadderSummary = {
@@ -108,6 +121,14 @@ export type HomeChallenge = {
   status: ChallengeStatus;
   kind: ChallengeKind;
   createdAt: string;
+};
+
+export type HomeSignup = {
+  id: string;
+  ladderId: string;
+  ladderName: string;
+  name: string;
+  joinedAt: string;
 };
 
 export type HomeMatch = {

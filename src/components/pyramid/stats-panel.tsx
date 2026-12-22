@@ -1,4 +1,17 @@
-import type { PyramidStats, StatRow } from "@/lib/pyramid/stats";
+import { useState } from "react";
+import { ChevronLeft, ChevronRight } from "lucide-react";
+import {
+  cursorFromPeriod,
+  periodChoices,
+  periodValue,
+  pyramidStats,
+  shiftStatPeriod,
+  type PyramidStats,
+  type StatPeriod,
+  type StatRow,
+} from "@/lib/pyramid/stats";
+import type { Match } from "@/lib/pyramid/types";
+import { cn } from "@/lib/cn";
 
 const PIE = ["#e0a84a", "#7ec8e3", "#f3b0a2", "#cfe8d4", "#e4d4f2", "#f6e7a8", "#f4c6dc", "#8fd0ea", "#d7b48a", "#9db8a4"];
 
@@ -91,6 +104,79 @@ function Bars({ rows, empty }: { rows: StatRow[]; empty: string }) {
   );
 }
 
+export function FilteredStats({
+  players,
+  matches,
+}: {
+  players: { id?: string; name: string; stippen: number }[];
+  matches: Match[];
+}) {
+  const [period, setPeriod] = useState<StatPeriod>("all");
+  const [cursor, setCursor] = useState(() => new Date());
+  const stats = pyramidStats(players, matches, cursor, period);
+  const choices: { id: StatPeriod; label: string }[] = [
+    { id: "all", label: "Alles" },
+    { id: "week", label: "Week" },
+    { id: "month", label: "Maand" },
+    { id: "year", label: "Jaar" },
+  ];
+  const picked = period === "all" ? null : period;
+  const options = picked ? periodChoices(matches, picked, cursor) : [];
+  const value = picked ? periodValue(cursor, picked) : "";
+  const atEnd = picked ? periodValue(shiftStatPeriod(cursor, picked, 1), picked) > periodValue(new Date(), picked) : true;
+  return (
+    <div className="flex flex-col gap-6">
+      <div className="grid grid-cols-4 gap-1" role="group" aria-label="Periode">
+        {choices.map((choice) => (
+          <button
+            key={choice.id}
+            type="button"
+            aria-pressed={period === choice.id}
+            className={cn("btn h-10 min-h-0 px-2 text-sm", period === choice.id ? "btn-brass" : "btn-ghost")}
+            onClick={() => setPeriod(choice.id)}
+          >
+            {choice.label}
+          </button>
+        ))}
+      </div>
+      {picked ? (
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            className="btn btn-ghost h-10 w-10 min-h-0 shrink-0 px-0"
+            aria-label="Vorige"
+            onClick={() => setCursor(shiftStatPeriod(cursor, picked, -1))}
+          >
+            <ChevronLeft className="size-4" />
+          </button>
+          <select
+            className="field min-w-0 flex-1"
+            aria-label={picked === "week" ? "Week" : picked === "month" ? "Maand" : "Jaar"}
+            value={value}
+            onChange={(event) => setCursor(cursorFromPeriod(picked, event.target.value))}
+          >
+            {options.map((option) => (
+              <option key={option.value} value={option.value}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            className="btn btn-ghost h-10 w-10 min-h-0 shrink-0 px-0"
+            aria-label="Volgende"
+            disabled={atEnd}
+            onClick={() => setCursor(shiftStatPeriod(cursor, picked, 1))}
+          >
+            <ChevronRight className="size-4" />
+          </button>
+        </div>
+      ) : null}
+      <StatsPanel stats={stats} />
+    </div>
+  );
+}
+
 export function StatsPanel({ stats }: { stats: PyramidStats }) {
   return (
     <div className="flex flex-col gap-6">
@@ -98,7 +184,7 @@ export function StatsPanel({ stats }: { stats: PyramidStats }) {
         {stats.played === 0 ? "Nog geen partijen." : `${stats.played} ${stats.played === 1 ? "partij" : "partijen"} meegeteld.`}
       </p>
       <section className="flex flex-col gap-2">
-        <h2 className="font-display text-2xl italic">Partijen per maand</h2>
+        <h2 className="font-display text-2xl italic">{stats.timelineTitle}</h2>
         <Bars rows={stats.months.filter((row) => row.value > 0).length ? stats.months : []} empty="Nog geen partijen." />
       </section>
       <section className="flex flex-col gap-2">
@@ -117,6 +203,14 @@ export function StatsPanel({ stats }: { stats: PyramidStats }) {
       <section className="flex flex-col gap-2">
         <h2 className="font-display text-2xl italic">Langste reeksen</h2>
         <Bars rows={stats.streaks} empty="Nog geen reeks." />
+      </section>
+      <section className="flex flex-col gap-2">
+        <h2 className="font-display text-2xl italic">Meest tegen elkaar</h2>
+        <Bars rows={stats.rivals} empty="Nog geen partijen tegen elkaar." />
+      </section>
+      <section className="flex flex-col gap-2">
+        <h2 className="font-display text-2xl italic">Meeste verschillende tegenstanders</h2>
+        <Bars rows={stats.variety} empty="Nog geen tegenstanders." />
       </section>
       <section className="flex flex-col gap-2">
         <h2 className="font-display text-2xl italic">Stippen op de troon</h2>

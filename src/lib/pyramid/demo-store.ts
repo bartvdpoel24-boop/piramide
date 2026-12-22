@@ -3,8 +3,8 @@ import { persist } from "zustand/middleware";
 import { cleanName, friendlyResult, isOnWall, isPyramidAdmin, nudgePlayer, parkPlayer, restorePlayer, reviseMatch, sameOutcome, scoreMatch, settleGroup } from "./rules";
 import { cleanEmail } from "./email";
 import { isChallengeExpired, playedAtFromDay, repairPlayedAt } from "./format";
-import { freshDemo, noteForIndex, withDemoSignups, type DemoState } from "./roster";
-import { type Challenge, type Match, type NoteColor, type SettleResult, type Slot } from "./types";
+import { demoJoinedAt, freshDemo, noteForIndex, WALL, withDemoSignups, type DemoState } from "./roster";
+import { type Challenge, type Match, type NoteColor, type SettleResult, type Slot, type Tournament } from "./types";
 import type { Player } from "./types";
 
 type DemoActions = {
@@ -37,9 +37,21 @@ type DemoActions = {
   revise: (matchId: string, winnerScore: number, loserScore: number, note: string, playedOn?: string | null, playedTime?: string | null, asOwner?: boolean) => SettleResult;
   removeMatch: (matchId: string) => void;
   add: (name: string) => void;
+  createTournament: (name: string, playerIds: string[]) => string;
+  setTournamentPlayers: (id: string, playerIds: string[]) => void;
+  recordTournament: (input: {
+    tournamentId: string;
+    leftId: string;
+    rightId: string;
+    leftScore: number;
+    rightScore: number;
+    playedOn?: string | null;
+    playedTime?: string | null;
+  }) => SettleResult;
   rename: (name: string) => void;
   setEmail: (email: string) => void;
   setNote: (color: NoteColor) => void;
+  setPrivacy: (patch: { anonymous?: boolean; anonymousResults?: boolean }) => void;
   loadBackup: (input: { players: Player[]; challenges: Challenge[]; matches: Match[]; personaId: string }) => void;
 };
 
@@ -323,9 +335,64 @@ export const useDemoStore = create<DemoState & DemoActions>()(
               userId: null,
               email: "",
               availability: [],
+              anonymous: false,
+              anonymousResults: false,
+              anonNo: Math.max(0, ...players.map((player) => player.anonNo ?? 0)) + 1,
+              joinedAt: new Date().toISOString(),
             },
           ],
         });
+      },
+      createTournament: (name, playerIds) => {
+        const cleaned = cleanName(name);
+        const ids = [...new Set(playerIds)];
+        const known = new Set(get().players.map((player) => player.id));
+        if (ids.length < 2 || ids.some((id) => !known.has(id))) throw new Error("Kies minstens twee deelnemers.");
+        const id = crypto.randomUUID();
+        const tournament: Tournament = { id, name: cleaned, playerIds: ids, createdAt: new Date().toISOString() };
+        set({ tournaments: [tournament, ...(get().tournaments ?? [])] });
+        return id;
+      },
+      setTournamentPlayers: (id, playerIds) => {
+        const ids = [...new Set(playerIds)];
+        const known = new Set(get().players.map((player) => player.id));
+        if (ids.length < 2 || ids.some((playerId) => !known.has(playerId))) {
+          throw new Error("Kies minstens twee deelnemers.");
+        }
+        const current = get().tournaments ?? [];
+        if (!current.some((tournament) => tournament.id === id)) throw new Error("Toernooi niet gevonden.");
+        set({
+          tournaments: current.map((tournament) => (tournament.id === id ? { ...tournament, playerIds: ids } : tournament)),
+        });
+      },
+      recordTournament: ({ tournamentId, leftId, rightId, leftScore, rightScore, playedOn, playedTime }) => {
+        const tournament = (get().tournaments ?? []).find((item) => item.id === tournamentId);
+        if (!tournament) throw new Error("Toernooi niet gevonden.");
+        if (!tournament.playerIds.includes(leftId) || !tournament.playerIds.includes(rightId)) {
+          throw new Error("Alleen deelnemers van dit toernooi.");
+        }
+        const settled = friendlyResult(get().players, leftId, rightId, leftScore, rightScore);
+        const playedAt = playedAtFromDay(playedOn, playedTime);
+        const match: Match = {
+          id: crypto.randomUUID(),
+          winnerId: settled.winnerId,
+          loserId: settled.loserId,
+          winnerName: settled.winnerName,
+          loserName: settled.loserName,
+          winnerScore: settled.winnerScore,
+          loserScore: settled.loserScore,
+          winnerRankBefore: settled.winnerRankBefore,
+          loserRankBefore: settled.loserRankBefore,
+          swapped: false,
+          stipAwarded: false,
+          playedAt,
+          createdAt: new Date().toISOString(),
+          note: "",
+          challengeId: null,
+          tournamentId,
+        };
+        set({ matches: [match, ...get().matches] });
+        return settled;
       },
       rename: (name) => {
         const clean = cleanName(name);
@@ -353,6 +420,13 @@ export const useDemoStore = create<DemoState & DemoActions>()(
           players: players.map((player) => (player.id === personaId ? { ...player, note: color } : player)),
         });
       },
+      setPrivacy: (patch) => {
+        const { players, personaId } = get();
+        if (!players.some((player) => player.id === personaId)) throw new Error("Speler niet gevonden.");
+        set({
+          players: players.map((player) => (player.id === personaId ? { ...player, ...patch } : player)),
+        });
+      },
       loadBackup: ({ players, challenges, matches, personaId }) => {
         if (!Array.isArray(players) || players.length === 0) throw new Error("Dit is geen piramide-backup.");
         const nextPersona = players.some((player) => player.id === personaId) ? personaId : players[0]!.id;
@@ -364,13 +438,22 @@ export const useDemoStore = create<DemoState & DemoActions>()(
         });
       },
     }),
-    { name: "piramide-demo-v1", version: 4, migrate: (persisted) => {
+    { name: "piramide-demo-v1", version: 7, migrate: (persisted) => {
       if (!persisted || typeof persisted !== "object") return freshDemo();
       const state = persisted as DemoState;
       if (!Array.isArray(state.players)) return freshDemo();
+      const wallIds = new Set(WALL.map((person) => person.id));
       return {
         ...state,
-        players: withDemoSignups(state.players).map((player) => ({ ...player, email: player.email ?? "" })),
+        tournaments: Array.isArray(state.tournaments) ? state.tournaments : [],
+        players: withDemoSignups(state.players).map((player, index) => ({
+          ...player,
+          email: player.email ?? "",
+          anonymous: Boolean(player.anonymous),
+          anonymousResults: Boolean(player.anonymousResults),
+          anonNo: player.anonNo && player.anonNo > 0 ? player.anonNo : index + 1,
+          joinedAt: player.joinedAt ?? (wallIds.has(player.id) ? demoJoinedAt(player.id, index) : player.joinedAt),
+        })),
         matches: Array.isArray(state.matches)
           ? state.matches.map((match) => ({ ...match, playedAt: repairPlayedAt(match.playedAt, match.createdAt) }))
           : [],

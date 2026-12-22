@@ -4,7 +4,18 @@
   "sideEffects": false,
   "type": "module",
   "overrides": {
-    "seroval": "1.6.11"
+    "seroval": "1.6.11",
+    "cross-spawn": "7.1.2",
+    "vite": "^8.4.5",
+    "@babel/core": {
+      "semver": "6.3.2"
+    },
+    "@babel/helper-compilation-targets": {
+      "semver": "6.3.2"
+    },
+    "@typescript-eslint/typescript-estree": {
+      "minimatch": "11.0.21"
+    }
   },
   "scripts": {
     "dev": "node scripts/with-app-env.mjs vite dev --host 0.0.0.0 --port 8080",
@@ -74,7 +85,7 @@
     "tw-animate-css": "^1.3.4",
     "typescript": "^5.7.0",
     "vaul": "^1.1.2",
-    "vite": "^8.2.0",
+    "vite": "^8.4.5",
     "zod": "^4.6.7",
     "zustand": "^5.0.0"
   },

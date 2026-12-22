@@ -4,6 +4,8 @@ import { AuthProvider } from "@/lib/auth/provider";
 import { ChunkReload } from "@/lib/error-component";
 import { PreviewHostBridge } from "@/components/preview-host-bridge";
 import { BootSplash } from "@/components/pyramid/splash";
+import { BreakSound } from "@/components/pyramid/break-sound";
+import { Atmosphere } from "@/components/pyramid/atmosphere";
 import appCss from "../styles.css?url";
 
 const APP_NAME = "Piramide";
@@ -37,6 +39,8 @@ export const Route = createRootRoute({
       <body>
         <PreviewHostBridge />
         <ChunkReload />
+        <Atmosphere />
+        <BreakSound />
         <AuthProvider>
           <BootSplash />
           <Outlet />

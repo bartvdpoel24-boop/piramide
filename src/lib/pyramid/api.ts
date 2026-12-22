@@ -1,5 +1,8 @@
 import { createServerFn } from "@tanstack/react-start";
 import { authMiddleware } from "@/lib/auth/middleware";
+import { memberMiddleware, optionalMember } from "./member-middleware";
+import { newGuestToken } from "./guest";
+import { overviewName, resultName } from "./privacy";
 import { cleanName, friendlyResult, isOnWall, isPyramidAdmin, normalizeSlots, parkPlayer, reviseMatch, sameOutcome, scoreMatch, settleGroup } from "./rules";
 import { challengeMail, cleanEmail } from "./email";
 import { challengeWhen, playedAtFromDay, repairPlayedAt } from "./format";
@@ -13,6 +16,7 @@ import {
   type Challenge,
   type HomeChallenge,
   type HomeMatch,
+  type HomeSignup,
   type MatchSide,
   type InvitePreview,
   type LadderSnapshot,
@@ -74,11 +78,15 @@ type PlayerRow = {
   note_color: string;
   notify_email: string | null;
   active: boolean;
+  anonymous: boolean;
+  anonymous_results: boolean;
+  anon_no: number | null;
+  created_at: unknown;
 };
 
 async function loadPlayers(sql: Sql, ladderId: string, parked = false): Promise<Player[]> {
   const rows = await sql<PlayerRow>`
-    select id, user_id, display_name, rank, stippen, note_color, notify_email, active
+    select id, user_id, display_name, rank, stippen, note_color, notify_email, active, anonymous, anonymous_results, anon_no, created_at
     from ladder_players
     where ladder_id = ${ladderId}
       and (${parked}::boolean or active)
@@ -107,6 +115,10 @@ async function loadPlayers(sql: Sql, ladderId: string, parked = false): Promise<
     email: row.notify_email ?? "",
     availability: byPlayer.get(row.id) ?? [],
     active: row.active !== false,
+    anonymous: Boolean(row.anonymous),
+    anonymousResults: Boolean(row.anonymous_results),
+    anonNo: row.anon_no == null ? undefined : Number(row.anon_no),
+    joinedAt: iso(row.created_at),
   }));
 }
 
@@ -205,15 +217,31 @@ async function snapshot(sql: Sql, userId: string, ladderId: string): Promise<Lad
     created_at: unknown;
     note: string;
     challenge_id: string | null;
+    tournament_id: string | null;
     sides: unknown;
     recorded_by: string;
   }>`
     select id, winner_id, loser_id, winner_name, loser_name, winner_score, loser_score,
-           winner_rank_before, loser_rank_before, swapped, stip_awarded, played_at, created_at, note, challenge_id, sides, recorded_by
+           winner_rank_before, loser_rank_before, swapped, stip_awarded, played_at, created_at, note, challenge_id, tournament_id, sides, recorded_by
     from ladder_matches
     where ladder_id = ${ladderId}
     order by played_at desc, created_at desc
   `;
+  const tournaments = await sql<{ id: string; name: string; created_at: unknown }>`
+    select id, name, created_at from tournaments where ladder_id = ${ladderId} order by created_at desc
+  `;
+  const members = await sql<{ tournament_id: string; player_id: string }>`
+    select tp.tournament_id, tp.player_id
+    from tournament_players tp
+    join tournaments t on t.id = tp.tournament_id
+    where t.ladder_id = ${ladderId}
+  `;
+  const playersByTournament = new Map<string, string[]>();
+  for (const member of members) {
+    const list = playersByTournament.get(member.tournament_id) ?? [];
+    list.push(member.player_id);
+    playersByTournament.set(member.tournament_id, list);
+  }
   return {
     id: access.ladder.id,
     name: access.ladder.name,
@@ -251,7 +279,14 @@ async function snapshot(sql: Sql, userId: string, ladderId: string): Promise<Lad
       recordedBy: row.recorded_by,
       note: row.note,
       challengeId: row.challenge_id,
+      tournamentId: row.tournament_id,
       sides: readSides(row.sides),
+    })),
+    tournaments: tournaments.map((row) => ({
+      id: row.id,
+      name: row.name,
+      createdAt: iso(row.created_at),
+      playerIds: playersByTournament.get(row.id) ?? [],
     })),
   };
 }
@@ -266,7 +301,7 @@ async function swapRanks(sql: Sql, ladderId: string, aId: string, aRank: number,
 }
 
 export const listMyLadders = createServerFn({ method: "GET" })
-  .middleware([authMiddleware])
+  .middleware([memberMiddleware])
   .handler(async ({ context }): Promise<{ ladders: LadderSummary[]; canJoin: boolean }> => {
     const sql = await db();
     const rows = await sql<{
@@ -276,6 +311,8 @@ export const listMyLadders = createServerFn({ method: "GET" })
       my_rank: number | null;
       my_name: string | null;
       king_name: string | null;
+      king_anonymous: boolean | null;
+      king_anon_no: number | null;
       me_active: boolean | null;
       player_count: number;
       open_challenges: number;
@@ -285,6 +322,8 @@ export const listMyLadders = createServerFn({ method: "GET" })
         me.display_name as my_name,
         me.active as me_active,
         king.display_name as king_name,
+        king.anonymous as king_anonymous,
+        king.anon_no as king_anon_no,
         (select count(*) from ladder_players p where p.ladder_id = l.id and p.active) as player_count,
         (select count(*) from ladder_challenges c
           where c.ladder_id = l.id and c.status in ('open', 'accepted')) as open_challenges
@@ -311,7 +350,9 @@ export const listMyLadders = createServerFn({ method: "GET" })
         inviteCode: row.invite_code,
         myRank: row.me_active && row.my_rank != null ? Number(row.my_rank) : null,
         myName: row.my_name,
-        kingName: row.king_name,
+        kingName: row.king_name
+          ? overviewName({ name: row.king_name, anonymous: Boolean(row.king_anonymous), anonNo: row.king_anon_no ?? undefined })
+          : null,
         playerCount: Number(row.player_count),
         openChallenges: Number(row.open_challenges),
       })),
@@ -320,8 +361,8 @@ export const listMyLadders = createServerFn({ method: "GET" })
   });
 
 export const homeFeed = createServerFn({ method: "GET" })
-  .middleware([authMiddleware])
-  .handler(async ({ context }): Promise<{ challenges: HomeChallenge[]; matches: HomeMatch[]; monthWins: { label: string; value: number; text: string }[] }> => {
+  .middleware([memberMiddleware])
+  .handler(async ({ context }): Promise<{ challenges: HomeChallenge[]; matches: HomeMatch[]; signups: HomeSignup[]; monthWins: { label: string; value: number; text: string }[] }> => {
     const sql = await db();
     await lapseChallenges(sql);
     const challenges = await sql<{
@@ -330,12 +371,18 @@ export const homeFeed = createServerFn({ method: "GET" })
       ladder_name: string;
       challenger_name: string;
       defender_name: string;
+      challenger_anonymous: boolean;
+      challenger_anon_no: number | null;
+      defender_anonymous: boolean;
+      defender_anon_no: number | null;
       status: HomeChallenge["status"];
       kind: string | null;
       created_at: unknown;
     }>`
       select c.id, c.ladder_id, l.name as ladder_name,
         ch.display_name as challenger_name, df.display_name as defender_name,
+        ch.anonymous as challenger_anonymous, ch.anon_no as challenger_anon_no,
+        df.anonymous as defender_anonymous, df.anon_no as defender_anon_no,
         c.status, c.kind, c.created_at
       from ladder_challenges c
       join ladders l on l.id = c.ladder_id
@@ -358,6 +405,12 @@ export const homeFeed = createServerFn({ method: "GET" })
       ladder_name: string;
       winner_name: string;
       loser_name: string;
+      winner_anonymous: boolean | null;
+      winner_results: boolean | null;
+      winner_anon_no: number | null;
+      loser_anonymous: boolean | null;
+      loser_results: boolean | null;
+      loser_anon_no: number | null;
       winner_score: number;
       loser_score: number;
       winner_rank_before: number;
@@ -368,30 +421,83 @@ export const homeFeed = createServerFn({ method: "GET" })
       sides: unknown;
     }>`
       select m.id, m.ladder_id, l.name as ladder_name,
-        m.winner_name, m.loser_name, m.winner_score, m.loser_score,
+        coalesce(w.display_name, m.winner_name) as winner_name,
+        coalesce(lo.display_name, m.loser_name) as loser_name,
+        w.anonymous as winner_anonymous, w.anonymous_results as winner_results, w.anon_no as winner_anon_no,
+        lo.anonymous as loser_anonymous, lo.anonymous_results as loser_results, lo.anon_no as loser_anon_no,
+        m.winner_score, m.loser_score,
         m.winner_rank_before, m.loser_rank_before, m.swapped, m.stip_awarded, m.played_at, m.sides
       from ladder_matches m
       join ladders l on l.id = m.ladder_id
-      where l.owner_id = ${context.userId}
-        or exists (
-          select 1 from ladder_players p
-          where p.ladder_id = l.id and p.user_id = ${context.userId}
+      left join ladder_players w on w.id = m.winner_id
+      left join ladder_players lo on lo.id = m.loser_id
+      where m.tournament_id is null
+        and (
+          l.owner_id = ${context.userId}
+          or exists (
+            select 1 from ladder_players p
+            where p.ladder_id = l.id and p.user_id = ${context.userId}
+          )
         )
       order by m.played_at desc, m.created_at desc
       limit 4
+    `;
+    const signups = await sql<{
+      id: string;
+      ladder_id: string;
+      ladder_name: string;
+      display_name: string;
+      anonymous: boolean;
+      anon_no: number | null;
+      created_at: unknown;
+    }>`
+      select p.id, p.ladder_id, l.name as ladder_name,
+        p.display_name, p.anonymous, p.anon_no, p.created_at
+      from ladder_players p
+      join ladders l on l.id = p.ladder_id
+      join (
+        select ladder_id, min(created_at) as started
+        from ladder_players
+        group by ladder_id
+      ) firsts on firsts.ladder_id = p.ladder_id
+      where p.active
+        and p.created_at > firsts.started + interval '2 minutes'
+        and p.created_at > now() - interval '30 days'
+        and (
+          l.owner_id = ${context.userId}
+          or exists (
+            select 1 from ladder_players me
+            where me.ladder_id = l.id and me.user_id = ${context.userId}
+          )
+        )
+      order by p.created_at desc
+      limit 8
     `;
     const since = new Date(Date.now() - 45 * 24 * 60 * 60 * 1000).toISOString();
     const monthMatches = await sql<{
       winner_name: string;
       loser_name: string;
+      winner_anonymous: boolean | null;
+      winner_results: boolean | null;
+      winner_anon_no: number | null;
+      loser_anonymous: boolean | null;
+      loser_results: boolean | null;
+      loser_anon_no: number | null;
       winner_score: number;
       loser_score: number;
       played_at: unknown;
     }>`
-      select m.winner_name, m.loser_name, m.winner_score, m.loser_score, m.played_at
+      select coalesce(w.display_name, m.winner_name) as winner_name,
+        coalesce(lo.display_name, m.loser_name) as loser_name,
+        w.anonymous as winner_anonymous, w.anonymous_results as winner_results, w.anon_no as winner_anon_no,
+        lo.anonymous as loser_anonymous, lo.anonymous_results as loser_results, lo.anon_no as loser_anon_no,
+        m.winner_score, m.loser_score, m.played_at
       from ladder_matches m
       join ladders l on l.id = m.ladder_id
+      left join ladder_players w on w.id = m.winner_id
+      left join ladder_players lo on lo.id = m.loser_id
       where m.played_at >= ${since}
+        and m.tournament_id is null
         and (
           l.owner_id = ${context.userId}
           or exists (
@@ -405,8 +511,16 @@ export const homeFeed = createServerFn({ method: "GET" })
         id: row.id,
         ladderId: row.ladder_id,
         ladderName: row.ladder_name,
-        challengerName: row.challenger_name,
-        defenderName: row.defender_name,
+        challengerName: overviewName({
+          name: row.challenger_name,
+          anonymous: Boolean(row.challenger_anonymous),
+          anonNo: row.challenger_anon_no ?? undefined,
+        }),
+        defenderName: overviewName({
+          name: row.defender_name,
+          anonymous: Boolean(row.defender_anonymous),
+          anonNo: row.defender_anon_no ?? undefined,
+        }),
         status: row.status,
         kind: asKind(row.kind),
         createdAt: iso(row.created_at),
@@ -415,8 +529,18 @@ export const homeFeed = createServerFn({ method: "GET" })
         id: row.id,
         ladderId: row.ladder_id,
         ladderName: row.ladder_name,
-        winnerName: row.winner_name,
-        loserName: row.loser_name,
+        winnerName: resultName({
+          name: row.winner_name,
+          anonymous: Boolean(row.winner_anonymous),
+          anonymousResults: Boolean(row.winner_results),
+          anonNo: row.winner_anon_no ?? undefined,
+        }),
+        loserName: resultName({
+          name: row.loser_name,
+          anonymous: Boolean(row.loser_anonymous),
+          anonymousResults: Boolean(row.loser_results),
+          anonNo: row.loser_anon_no ?? undefined,
+        }),
         winnerScore: Number(row.winner_score),
         loserScore: Number(row.loser_score),
         winnerRankBefore: Number(row.winner_rank_before),
@@ -426,10 +550,31 @@ export const homeFeed = createServerFn({ method: "GET" })
         playedAt: iso(row.played_at),
         sides: readSides(row.sides),
       })),
+      signups: signups.map((row) => ({
+        id: row.id,
+        ladderId: row.ladder_id,
+        ladderName: row.ladder_name,
+        name: overviewName({
+          name: row.display_name,
+          anonymous: Boolean(row.anonymous),
+          anonNo: row.anon_no ?? undefined,
+        }),
+        joinedAt: iso(row.created_at),
+      })),
       monthWins: monthWinShare(
         monthMatches.map((row) => ({
-          winnerName: row.winner_name,
-          loserName: row.loser_name,
+          winnerName: resultName({
+            name: row.winner_name,
+            anonymous: Boolean(row.winner_anonymous),
+            anonymousResults: Boolean(row.winner_results),
+            anonNo: row.winner_anon_no ?? undefined,
+          }),
+          loserName: resultName({
+            name: row.loser_name,
+            anonymous: Boolean(row.loser_anonymous),
+            anonymousResults: Boolean(row.loser_results),
+            anonNo: row.loser_anon_no ?? undefined,
+          }),
           winnerScore: Number(row.winner_score),
           loserScore: Number(row.loser_score),
           playedAt: iso(row.played_at),
@@ -471,28 +616,28 @@ export const createLadder = createServerFn({ method: "POST" })
         const id = crypto.randomUUID();
         const linked = claim?.id === person.id;
         await sql`
-          insert into ladder_players (id, ladder_id, user_id, display_name, rank, stippen, note_color)
+          insert into ladder_players (id, ladder_id, user_id, display_name, rank, stippen, note_color, anon_no)
           values (
             ${id}, ${ladderId}, ${linked ? context.userId : null}, ${person.name},
-            ${index + 1}, 0, ${person.note}
+            ${index + 1}, 0, ${person.note}, ${index + 1}
           )
         `;
       }
       if (!claim) {
         await sql`
-          insert into ladder_players (id, ladder_id, user_id, display_name, rank, stippen, note_color)
+          insert into ladder_players (id, ladder_id, user_id, display_name, rank, stippen, note_color, anon_no)
           values (
             ${crypto.randomUUID()}, ${ladderId}, ${context.userId}, ${data.claimName},
-            ${WALL.length + 1}, 0, ${noteForIndex(WALL.length)}
+            ${WALL.length + 1}, 0, ${noteForIndex(WALL.length)}, ${WALL.length + 1}
           )
         `;
       }
     } else {
       await sql`
-        insert into ladder_players (id, ladder_id, user_id, display_name, rank, stippen, note_color)
+        insert into ladder_players (id, ladder_id, user_id, display_name, rank, stippen, note_color, anon_no)
         values (
           ${crypto.randomUUID()}, ${ladderId}, ${context.userId}, ${data.claimName},
-          1, 0, 'sky'
+          1, 0, 'sky', 1
         )
       `;
     }
@@ -532,7 +677,7 @@ export const peekInvite = createServerFn({ method: "GET" })
   });
 
 export const previewInvite = createServerFn({ method: "POST" })
-  .middleware([authMiddleware])
+  .middleware([optionalMember])
   .validator((code: string) => normalizeInviteCode(code))
   .handler(async ({ context, data: code }): Promise<InvitePreview> => {
     const sql = await db();
@@ -541,17 +686,25 @@ export const previewInvite = createServerFn({ method: "POST" })
     `;
     const ladder = ladders[0];
     if (!ladder) throw new Error("Geen piramide met die code.");
-    const players = await sql<{ id: string; display_name: string; rank: number; user_id: string | null }>`
-      select id, display_name, rank, user_id from ladder_players where ladder_id = ${ladder.id} order by rank
+    const players = await sql<{
+      id: string;
+      display_name: string;
+      rank: number;
+      user_id: string | null;
+      anonymous: boolean;
+      anon_no: number | null;
+    }>`
+      select id, display_name, rank, user_id, anonymous, anon_no
+      from ladder_players where ladder_id = ${ladder.id} order by rank
     `;
     return {
       id: ladder.id,
       name: ladder.name,
       playerCount: players.length,
-      alreadyIn: players.some((player) => player.user_id === context.userId),
+      alreadyIn: Boolean(context.userId && players.some((player) => player.user_id === context.userId)),
       players: players.map((player) => ({
         id: player.id,
-        name: player.display_name,
+        name: overviewName({ name: player.display_name, anonymous: Boolean(player.anonymous), anonNo: player.anon_no ?? undefined }),
         rank: Number(player.rank),
         claimed: Boolean(player.user_id),
       })),
@@ -589,17 +742,76 @@ export const joinLadder = createServerFn({ method: "POST" })
     `;
     const rank = Number(counts[0]?.max_rank ?? 0) + 1;
     await sql`
-      insert into ladder_players (id, ladder_id, user_id, display_name, rank, stippen, note_color)
+      insert into ladder_players (id, ladder_id, user_id, display_name, rank, stippen, note_color, anon_no)
       values (
         ${crypto.randomUUID()}, ${ladder.id}, ${context.userId}, ${data.name},
-        ${rank}, 0, ${noteForIndex(rank)}
+        ${rank}, 0, ${noteForIndex(rank)},
+        (select coalesce(max(anon_no), 0) + 1 from ladder_players where ladder_id = ${ladder.id})
       )
     `;
     return { id: ladder.id };
   });
 
+export const joinAsGuest = createServerFn({ method: "POST" })
+  .validator((input: { code: string; playerId: string | null; name: string; token?: string }) => {
+    const code = normalizeInviteCode(input?.code ?? "");
+    const playerId = input?.playerId ? String(input.playerId) : null;
+    const name = playerId ? "" : cleanName(input?.name ?? "");
+    const token = String(input?.token ?? "").trim();
+    return { code, playerId, name, token: /^[a-f0-9]{64}$/.test(token) ? token : "" };
+  })
+  .handler(async ({ data }) => {
+    const { assertSameSiteRequest } = await import("@/lib/auth/isolation.server");
+    assertSameSiteRequest();
+    const sql = await db();
+    const ladders = await sql<{ id: string }>`select id from ladders where invite_code = ${data.code}`;
+    const ladder = ladders[0];
+    if (!ladder) throw new Error("Geen piramide met die code.");
+    const known = data.token
+      ? await sql<{ user_id: string | null }>`
+          select user_id from ladder_players where guest_token = ${data.token} and user_id like 'guest:%' limit 1
+        `
+      : [];
+    const userId = known[0]?.user_id || `guest:${crypto.randomUUID()}`;
+    const existing = await sql<{ guest_token: string | null }>`
+      select guest_token from ladder_players where ladder_id = ${ladder.id} and user_id = ${userId} limit 1
+    `;
+    if (existing[0]) {
+      const token = existing[0].guest_token || newGuestToken();
+      if (!existing[0].guest_token) {
+        await sql`update ladder_players set guest_token = ${token} where ladder_id = ${ladder.id} and user_id = ${userId}`;
+      }
+      return { id: ladder.id, token };
+    }
+    const token = newGuestToken();
+    if (data.playerId) {
+      const updated = await sql<{ id: string }>`
+        update ladder_players
+        set user_id = ${userId}, guest_token = ${token}
+        where id = ${data.playerId} and ladder_id = ${ladder.id} and user_id is null
+        returning id
+      `;
+      if (!updated[0]) throw new Error("Die naam is al gekoppeld. Kies een andere.");
+      return { id: ladder.id, token };
+    }
+    const counts = await sql<{ max_rank: number | null }>`
+      select max(rank) as max_rank from ladder_players where ladder_id = ${ladder.id} and active
+    `;
+    const rank = Number(counts[0]?.max_rank ?? 0) + 1;
+    await sql`
+      insert into ladder_players (id, ladder_id, user_id, display_name, rank, stippen, note_color, anon_no, guest_token)
+      values (
+        ${crypto.randomUUID()}, ${ladder.id}, ${userId}, ${data.name},
+        ${rank}, 0, ${noteForIndex(rank)},
+        (select coalesce(max(anon_no), 0) + 1 from ladder_players where ladder_id = ${ladder.id}),
+        ${token}
+      )
+    `;
+    return { id: ladder.id, token };
+  });
+
 export const getLadder = createServerFn({ method: "GET" })
-  .middleware([authMiddleware])
+  .middleware([memberMiddleware])
   .validator((id: string) => {
     if (typeof id !== "string" || id.length < 8) throw new Error("Ladder niet gevonden.");
     return id;
@@ -610,7 +822,7 @@ export const getLadder = createServerFn({ method: "GET" })
   });
 
 export const setAvailability = createServerFn({ method: "POST" })
-  .middleware([authMiddleware])
+  .middleware([memberMiddleware])
   .validator((input: { ladderId: string; slots: Slot[] }) => {
     if (!input?.ladderId) throw new Error("Ladder ontbreekt.");
     const slots = Array.isArray(input.slots) ? input.slots : [];
@@ -631,7 +843,7 @@ export const setAvailability = createServerFn({ method: "POST" })
   });
 
 export const setNotifyEmail = createServerFn({ method: "POST" })
-  .middleware([authMiddleware])
+  .middleware([memberMiddleware])
   .validator((input: { ladderId: string; email?: string }) => {
     if (!input?.ladderId) throw new Error("Ladder ontbreekt.");
     return { ladderId: String(input.ladderId), email: cleanEmail(String(input.email ?? "")) };
@@ -645,7 +857,7 @@ export const setNotifyEmail = createServerFn({ method: "POST" })
   });
 
 export const setNoteColor = createServerFn({ method: "POST" })
-  .middleware([authMiddleware])
+  .middleware([memberMiddleware])
   .validator((input: { ladderId: string; color?: string }) => {
     if (!input?.ladderId) throw new Error("Ladder ontbreekt.");
     const color = asNoteColor(String(input.color ?? ""));
@@ -661,7 +873,7 @@ export const setNoteColor = createServerFn({ method: "POST" })
   });
 
 export const sendChallengeNotice = createServerFn({ method: "POST" })
-  .middleware([authMiddleware])
+  .middleware([memberMiddleware])
   .validator(
     (input: { to?: string; challenger?: string; ladder?: string; when?: string; message?: string; free?: boolean }) => {
       const to = cleanEmail(String(input?.to ?? ""));
@@ -683,7 +895,7 @@ export const sendChallengeNotice = createServerFn({ method: "POST" })
   });
 
 export const createChallenge = createServerFn({ method: "POST" })
-  .middleware([authMiddleware])
+  .middleware([memberMiddleware])
   .validator(
     (input: {
       ladderId: string;
@@ -743,7 +955,7 @@ export const createChallenge = createServerFn({ method: "POST" })
     if ((data.kind === "challenge" || data.kind === "friendly") && defender.email) {
       const mail = challengeMail({
         to: defender.email,
-        challenger: me.name,
+        challenger: overviewName(me),
         ladder: access.ladder.name,
         when: challengeWhen({
           proposedDay: data.day,
@@ -760,7 +972,7 @@ export const createChallenge = createServerFn({ method: "POST" })
   });
 
 export const respondChallenge = createServerFn({ method: "POST" })
-  .middleware([authMiddleware])
+  .middleware([memberMiddleware])
   .validator((input: { ladderId: string; challengeId: string; action: "accept" | "decline" | "cancel" }) => {
     if (!input?.ladderId || !input.challengeId) throw new Error("Uitdaging ontbreekt.");
     if (input.action !== "accept" && input.action !== "decline" && input.action !== "cancel") {
@@ -805,7 +1017,7 @@ export const respondChallenge = createServerFn({ method: "POST" })
   });
 
 export const recordResult = createServerFn({ method: "POST" })
-  .middleware([authMiddleware])
+  .middleware([memberMiddleware])
   .validator(
     (input: {
       ladderId: string;
@@ -913,7 +1125,7 @@ export const recordResult = createServerFn({ method: "POST" })
   });
 
 export const recordGroupResult = createServerFn({ method: "POST" })
-  .middleware([authMiddleware])
+  .middleware([memberMiddleware])
   .validator((input: { ladderId: string; sides: { id: string; score: number }[]; note: string; playedOn?: string | null; playedTime?: string | null }) => {
     if (!input?.ladderId || !Array.isArray(input.sides) || input.sides.length < 2) {
       throw new Error("Kies minstens twee spelers.");
@@ -958,6 +1170,116 @@ export const recordGroupResult = createServerFn({ method: "POST" })
       stipAwarded: settled.stipAwarded,
       draw: settled.draw,
       winnerName: top.name,
+    };
+  });
+
+export const createTournament = createServerFn({ method: "POST" })
+  .middleware([memberMiddleware])
+  .validator((input: { ladderId: string; name: string; playerIds: string[] }) => {
+    if (!input?.ladderId) throw new Error("Piramide ontbreekt.");
+    const playerIds = [...new Set((input.playerIds ?? []).map((id) => String(id)))];
+    if (playerIds.length < 2) throw new Error("Kies minstens twee deelnemers.");
+    return { ladderId: String(input.ladderId), name: cleanName(input.name ?? ""), playerIds };
+  })
+  .handler(async ({ context, data }) => {
+    const sql = await db();
+    await requireLadder(sql, context.userId, data.ladderId);
+    const players = await loadPlayers(sql, data.ladderId, true);
+    const known = new Set(players.map((player) => player.id));
+    if (data.playerIds.some((id) => !known.has(id))) throw new Error("Een deelnemer hoort niet bij deze piramide.");
+    const id = crypto.randomUUID();
+    await sql`
+      insert into tournaments (id, ladder_id, name) values (${id}, ${data.ladderId}, ${data.name})
+    `;
+    for (const playerId of data.playerIds) {
+      await sql`insert into tournament_players (tournament_id, player_id) values (${id}, ${playerId})`;
+    }
+    return { id };
+  });
+
+export const setTournamentPlayers = createServerFn({ method: "POST" })
+  .middleware([memberMiddleware])
+  .validator((input: { ladderId: string; tournamentId: string; playerIds: string[] }) => {
+    if (!input?.ladderId || !input.tournamentId) throw new Error("Toernooi ontbreekt.");
+    const playerIds = [...new Set((input.playerIds ?? []).map((id) => String(id)))];
+    if (playerIds.length < 2) throw new Error("Kies minstens twee deelnemers.");
+    return { ladderId: String(input.ladderId), tournamentId: String(input.tournamentId), playerIds };
+  })
+  .handler(async ({ context, data }) => {
+    const sql = await db();
+    await requireLadder(sql, context.userId, data.ladderId);
+    const found = await sql<{ id: string }>`
+      select id from tournaments where id = ${data.tournamentId} and ladder_id = ${data.ladderId}
+    `;
+    if (!found[0]) throw new Error("Toernooi niet gevonden.");
+    const players = await loadPlayers(sql, data.ladderId, true);
+    const known = new Set(players.map((player) => player.id));
+    if (data.playerIds.some((id) => !known.has(id))) throw new Error("Een deelnemer hoort niet bij deze piramide.");
+    await sql`delete from tournament_players where tournament_id = ${data.tournamentId}`;
+    for (const playerId of data.playerIds) {
+      await sql`insert into tournament_players (tournament_id, player_id) values (${data.tournamentId}, ${playerId})`;
+    }
+    return { ok: true as const };
+  });
+
+export const recordTournamentResult = createServerFn({ method: "POST" })
+  .middleware([memberMiddleware])
+  .validator((input: {
+    ladderId: string;
+    tournamentId: string;
+    leftId: string;
+    rightId: string;
+    leftScore: number;
+    rightScore: number;
+    playedOn?: string | null;
+    playedTime?: string | null;
+  }) => {
+    if (!input?.ladderId || !input.tournamentId || !input.leftId || !input.rightId) {
+      throw new Error("Kies beide spelers.");
+    }
+    return {
+      ladderId: String(input.ladderId),
+      tournamentId: String(input.tournamentId),
+      leftId: String(input.leftId),
+      rightId: String(input.rightId),
+      leftScore: Number(input.leftScore),
+      rightScore: Number(input.rightScore),
+      playedAt: playedAtFromDay(input.playedOn, input.playedTime),
+    };
+  })
+  .handler(async ({ context, data }) => {
+    const sql = await db();
+    await requireLadder(sql, context.userId, data.ladderId);
+    const found = await sql<{ id: string }>`
+      select id from tournaments where id = ${data.tournamentId} and ladder_id = ${data.ladderId}
+    `;
+    if (!found[0]) throw new Error("Toernooi niet gevonden.");
+    const members = await sql<{ player_id: string }>`
+      select player_id from tournament_players where tournament_id = ${data.tournamentId}
+    `;
+    const allowed = new Set(members.map((row) => row.player_id));
+    if (!allowed.has(data.leftId) || !allowed.has(data.rightId)) {
+      throw new Error("Alleen deelnemers van dit toernooi.");
+    }
+    const players = await loadPlayers(sql, data.ladderId, true);
+    const settled = friendlyResult(players, data.leftId, data.rightId, data.leftScore, data.rightScore);
+    await sql`
+      insert into ladder_matches (
+        id, ladder_id, challenge_id, tournament_id, winner_id, loser_id, winner_name, loser_name,
+        winner_score, loser_score, winner_rank_before, loser_rank_before,
+        swapped, stip_awarded, played_at, note, recorded_by
+      ) values (
+        ${crypto.randomUUID()}, ${data.ladderId}, ${null}, ${data.tournamentId},
+        ${settled.winnerId}, ${settled.loserId}, ${settled.winnerName}, ${settled.loserName},
+        ${settled.winnerScore}, ${settled.loserScore}, ${settled.winnerRankBefore}, ${settled.loserRankBefore},
+        ${false}, ${false}, ${data.playedAt}::timestamptz, ${""}, ${context.userId}
+      )
+    `;
+    return {
+      swapped: false,
+      stipAwarded: false,
+      draw: settled.draw,
+      winnerName: settled.winnerName,
     };
   });
 
@@ -1043,7 +1365,7 @@ async function writeRoster(sql: Sql, ladderId: string, players: Player[]) {
 }
 
 export const editResult = createServerFn({ method: "POST" })
-  .middleware([authMiddleware])
+  .middleware([memberMiddleware])
   .validator((input: { ladderId: string; matchId: string; winnerScore: number; loserScore: number; note?: string; playedOn?: string | null; playedTime?: string | null }) => {
     if (!input?.ladderId || !input.matchId) throw new Error("Uitslag ontbreekt.");
     const winnerScore = Number(input.winnerScore);
@@ -1131,7 +1453,7 @@ export const editResult = createServerFn({ method: "POST" })
   });
 
 export const deleteResult = createServerFn({ method: "POST" })
-  .middleware([authMiddleware])
+  .middleware([memberMiddleware])
   .validator((input: { ladderId: string; matchId: string }) => {
     if (!input?.ladderId || !input.matchId) throw new Error("Uitslag ontbreekt.");
     return { ladderId: String(input.ladderId), matchId: String(input.matchId) };
@@ -1191,7 +1513,7 @@ export const deleteResult = createServerFn({ method: "POST" })
   });
 
 export const renameMe = createServerFn({ method: "POST" })
-  .middleware([authMiddleware])
+  .middleware([memberMiddleware])
   .validator((input: { ladderId: string; name: string }) => ({
     ladderId: String(input?.ladderId ?? ""),
     name: cleanName(input?.name ?? ""),
@@ -1219,6 +1541,29 @@ export const renameMe = createServerFn({ method: "POST" })
     return { ok: true };
   });
 
+export const setPrivacy = createServerFn({ method: "POST" })
+  .middleware([memberMiddleware])
+  .validator((input: { ladderId: string; anonymous: boolean; anonymousResults: boolean }) => ({
+    ladderId: String(input?.ladderId ?? ""),
+    anonymous: Boolean(input?.anonymous),
+    anonymousResults: Boolean(input?.anonymousResults),
+  }))
+  .handler(async ({ context, data }) => {
+    const sql = await db();
+    await requireLadder(sql, context.userId, data.ladderId);
+    const mine = await sql<{ id: string }>`
+      select id from ladder_players
+      where ladder_id = ${data.ladderId} and user_id = ${context.userId}
+    `;
+    if (!mine[0]) throw new Error("Koppel eerst je naam aan de ladder.");
+    await sql`
+      update ladder_players
+      set anonymous = ${data.anonymous}, anonymous_results = ${data.anonymousResults}
+      where id = ${mine[0].id} and ladder_id = ${data.ladderId}
+    `;
+    return { ok: true as const };
+  });
+
 export const addLadderPlayer = createServerFn({ method: "POST" })
   .middleware([authMiddleware])
   .validator((input: { ladderId: string; name: string }) => ({
@@ -1239,9 +1584,10 @@ export const addLadderPlayer = createServerFn({ method: "POST" })
     `;
     const rank = Number(counts[0]?.max_rank ?? 0) + 1;
     await sql`
-      insert into ladder_players (id, ladder_id, user_id, display_name, rank, stippen, note_color)
+      insert into ladder_players (id, ladder_id, user_id, display_name, rank, stippen, note_color, anon_no)
       values (
-        ${crypto.randomUUID()}, ${data.ladderId}, null, ${data.name}, ${rank}, 0, ${noteForIndex(rank)}
+        ${crypto.randomUUID()}, ${data.ladderId}, null, ${data.name}, ${rank}, 0, ${noteForIndex(rank)},
+        (select coalesce(max(anon_no), 0) + 1 from ladder_players where ladder_id = ${data.ladderId})
       )
     `;
     return { ok: true };

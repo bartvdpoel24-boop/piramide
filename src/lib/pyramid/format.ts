@@ -32,6 +32,21 @@ export function fmtDay(iso: string) {
   }).format(date);
 }
 
+export function recentSignups<T extends { id: string; joinedAt?: string; active?: boolean }>(players: T[], limit = 6) {
+  const stamped = players.filter((player) => player.active !== false && player.joinedAt);
+  if (stamped.length === 0) return [];
+  const earliest = Math.min(...stamped.map((player) => new Date(player.joinedAt!).getTime()));
+  const cutoff = earliest + 2 * 60 * 1000;
+  const since = Date.now() - 30 * 24 * 60 * 60 * 1000;
+  return stamped
+    .filter((player) => {
+      const joined = new Date(player.joinedAt!).getTime();
+      return joined > cutoff && joined >= since;
+    })
+    .sort((a, b) => new Date(b.joinedAt!).getTime() - new Date(a.joinedAt!).getTime())
+    .slice(0, limit);
+}
+
 export function fmtWhen(iso: string) {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return "";

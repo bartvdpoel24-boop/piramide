@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useCurrentUserState } from "@/lib/auth/use-current-user";
-import { joinLadder, peekInvite } from "@/lib/pyramid/api";
+import { joinAsGuest, joinLadder, peekInvite } from "@/lib/pyramid/api";
+import { readGuestTokens, rememberGuestToken } from "@/lib/pyramid/guest";
 import { normalizeInviteCode } from "@/lib/pyramid/share";
 import { JoinForm, SignInButtons } from "@/components/pyramid/lobby";
 import { RackMark } from "@/components/pyramid/mark";
@@ -83,17 +84,20 @@ function JoinPage() {
             <h1 className="font-display text-4xl italic">{title ?? "Uitnodiging"}</h1>
             <p className="text-ivory-dim">
               {blad
-                ? user
-                  ? `Je wordt gekoppeld aan het briefje${seatName ? ` van ${seatName}` : ""}.`
-                  : `Log in met Google. Daarna word je gekoppeld aan het briefje${seatName ? ` van ${seatName}` : ""}.`
-                : user
-                  ? "Koppel je naam aan een briefje, of schrijf je onderaan in."
-                  : "Log in met Google. Daarna kies je je briefje en doe je mee."}
+                ? `Je koppelt jezelf aan het briefje${seatName ? ` van ${seatName}` : ""}. Een account is niet nodig.`
+                : "Kies je briefje of schrijf je onderaan in. Een account is niet nodig."}
             </p>
             {isPending ? <div className="panel h-24 animate-pulse" /> : null}
-            {!isPending && !user ? <SignInButtons callback={back} /> : null}
+            {!isPending && !user && blad ? <ClaimSeat asGuest code={code} playerId={blad} onJoined={go} /> : null}
+            {!isPending && !user && !blad ? <JoinForm asGuest onJoined={go} initialCode={code} locked /> : null}
             {!isPending && user && blad ? <ClaimSeat code={code} playerId={blad} onJoined={go} /> : null}
             {!isPending && user && !blad ? <JoinForm onJoined={go} initialCode={code} locked /> : null}
+            {!isPending && !user ? (
+              <div className="flex flex-col gap-2">
+                <p className="text-sm text-ivory-dim">Liever ook op een andere telefoon? Log dan in.</p>
+                <SignInButtons callback={back} />
+              </div>
+            ) : null}
           </>
         )}
       </div>
@@ -101,7 +105,17 @@ function JoinPage() {
   );
 }
 
-function ClaimSeat({ code, playerId, onJoined }: { code: string; playerId: string; onJoined: (id: string) => void }) {
+function ClaimSeat({
+  code,
+  playerId,
+  onJoined,
+  asGuest = false,
+}: {
+  code: string;
+  playerId: string;
+  onJoined: (id: string) => void;
+  asGuest?: boolean;
+}) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -115,7 +129,13 @@ function ClaimSeat({ code, playerId, onJoined }: { code: string; playerId: strin
         onClick={() => {
           setBusy(true);
           setError(null);
-          joinLadder({ data: { code, playerId, name: "" } })
+          const done = asGuest
+            ? joinAsGuest({ data: { code, playerId, name: "", token: readGuestTokens()[0] ?? "" } }).then((result) => {
+                rememberGuestToken(result.token);
+                return result;
+              })
+            : joinLadder({ data: { code, playerId, name: "" } });
+          done
             .then((result) => onJoined(result.id))
             .catch((reason: unknown) => {
               setError(errorText(reason));
@@ -123,8 +143,9 @@ function ClaimSeat({ code, playerId, onJoined }: { code: string; playerId: strin
             });
         }}
       >
-        {busy ? "Bezig…" : "Koppel dit briefje"}
+        {busy ? "Bezig…" : "Dit briefje is van mij"}
       </button>
     </div>
   );
 }
+

@@ -38,6 +38,12 @@ function DemoPage() {
       players={state.players}
       challenges={state.challenges}
       matches={state.matches}
+      tournaments={state.tournaments ?? []}
+      onCreateTournament={async (input) => state.createTournament(input.name, input.playerIds)}
+      onSetTournamentPlayers={async (id, playerIds) => state.setTournamentPlayers(id, playerIds)}
+      onTournamentResult={async (input) => {
+        state.recordTournament(input);
+      }}
       onPersona={state.setPersona}
       onReset={state.reset}
       onChallenge={async (input) => {

@@ -7,21 +7,27 @@ import {
   amsterdamDate,
   amsterdamTime,
   challengeWhen,
+  fmtDay,
   fmtSlot,
+  fmtPlainDate,
   fmtWhen,
   isChallengeExpired,
   matchSummary,
+  recentSignups,
 } from "@/lib/pyramid/format";
 import { canChallengeUp, isOnWall, isPyramidAdmin, overlapSlots, pyramidRows, reviseMatch, sameOutcome, scoreMatch, settleGroup } from "@/lib/pyramid/rules";
 import { NOTE_BG } from "@/lib/pyramid/notes";
 import { eloDeltas, eloRatings, ELO_START, fmtEloDelta } from "@/lib/pyramid/elo";
-import { currentStreaks, currentMonthLabel, headToHead, lastResults, monthWinShare, playerResults, type LastResult } from "@/lib/pyramid/stats";
+import { currentStreaks, currentMonthLabel, headToHead, lastResults, monthWinShare, playerResults, withCurrentNames, type LastResult } from "@/lib/pyramid/stats";
 import { joinMessage, joinUrl, seatMessage, whatsAppHref } from "@/lib/pyramid/share";
-import type { Challenge, Match, Player, Slot } from "@/lib/pyramid/types";
+import type { Challenge, Match, Player, Slot, Tournament } from "@/lib/pyramid/types";
 import { cn } from "@/lib/cn";
 import { RackMark } from "./mark";
 import { WinPie } from "./stats-panel";
 import { Shell } from "./shell";
+import { overviewName } from "@/lib/pyramid/privacy";
+import { openStatistics } from "./menu";
+import { TournamentMode } from "./tournament-mode";
 
 type Tab = "home" | "piramide" | "uitslagen" | "uitdagingen" | "deelnemers";
 
@@ -82,6 +88,18 @@ export type LadderActions = {
   onAdd?: (name: string) => Promise<void>;
   onPersona?: (playerId: string) => void;
   onReset?: () => void;
+  tournaments?: Tournament[];
+  onCreateTournament?: (input: { name: string; playerIds: string[] }) => Promise<string>;
+  onSetTournamentPlayers?: (id: string, playerIds: string[]) => Promise<void>;
+  onTournamentResult?: (input: {
+    tournamentId: string;
+    leftId: string;
+    rightId: string;
+    leftScore: number;
+    rightScore: number;
+    playedOn: string;
+    playedTime: string;
+  }) => Promise<void>;
 };
 
 type Props = LadderActions & {
@@ -124,11 +142,34 @@ function HomeTab({
   const recent = [...matches]
     .sort((a, b) => new Date(b.playedAt).getTime() - new Date(a.playedAt).getTime())
     .slice(0, 6);
+  const newcomers = recentSignups(players);
   return (
     <div className="flex flex-col gap-4">
       <section className="flex flex-col gap-2">
         <h2 className="font-display text-2xl italic">Winsten in {currentMonthLabel()}</h2>
-        <WinPie rows={monthWinShare(matches)} empty="Deze maand nog geen winst." />
+        <WinPie rows={monthWinShare(withCurrentNames(matches, players))} empty="Deze maand nog geen winst." />
+        <button
+          type="button"
+          className="self-start text-sm text-ivory underline decoration-brass underline-offset-2"
+          onClick={() => openStatistics()}
+        >
+          Naar de statistieken
+        </button>
+      </section>
+      <section className="flex flex-col gap-2">
+        <h2 className="font-display text-2xl italic">Nieuw aangemeld</h2>
+        {newcomers.length === 0 ? (
+          <p className="panel p-4 text-sm text-ivory-dim">Nog geen nieuwe aanmeldingen.</p>
+        ) : (
+          <ul className="flex flex-col gap-2">
+            {newcomers.map((player) => (
+              <li key={player.id} className="panel p-4">
+                <span className="font-display block text-xl italic">{player.name}</span>
+                <span className="text-sm text-ivory-dim">{player.joinedAt ? fmtDay(player.joinedAt) : ""}</span>
+              </li>
+            ))}
+          </ul>
+        )}
       </section>
       <section className="flex flex-col gap-2">
         <button type="button" className="self-start font-display text-2xl italic" onClick={() => onOpen("uitdagingen")}>
@@ -168,7 +209,7 @@ function HomeTab({
             {recent.map((item) => (
               <li key={item.id}>
                 <button type="button" className="panel block w-full p-4 text-left" onClick={() => onOpen("uitslagen")}>
-                  <span className="font-display block text-xl italic">{matchSummary(item)}</span>
+                  <span className="font-display block text-xl italic">{matchSummary(withCurrentNames([item], players)[0] ?? item)}</span>
                   <span className="text-sm text-ivory-dim">{fmtWhen(item.playedAt)}</span>
                 </button>
               </li>
@@ -181,13 +222,21 @@ function HomeTab({
 }
 
 export function LadderScreen(props: Props) {
-  const { players, meId, challengeRange, challenges, matches } = props;
+  const source = props.players;
+  const players = useMemo(() => source.map((player) => ({ ...player, name: overviewName(player) })), [source]);
+  const { meId, challengeRange, challenges } = props;
+  const realMe = source.find((player) => player.id === meId) ?? null;
+  const matches = useMemo(() => props.matches.filter((match) => !match.tournamentId), [props.matches]);
+  const tournaments = props.tournaments ?? [];
   const wall = useMemo(() => players.filter((player) => isOnWall(player)), [players]);
   const bench = useMemo(() => players.filter((player) => !isOnWall(player)), [players]);
   const me = players.find((player) => player.id === meId) ?? null;
   const king = wall.find((player) => player.rank === 1) ?? null;
   const [selectedId, setSelectedId] = useState<string | null>(isOnWall(me ?? { active: false }) ? me?.id ?? king?.id ?? null : king?.id ?? null);
   const [tab, setTab] = useState<Tab>("home");
+  const [tourneyOn, setTourneyOn] = useState(false);
+  const [tourneyId, setTourneyId] = useState<string | null>(null);
+  const [tourneyTab, setTourneyTab] = useState<"lijst" | "deelnemers" | "uitslagen">("lijst");
   const [approach, setApproach] = useState<{ id: string; kind: "challenge" | "invite" | "friendly" } | null>(null);
   const [listMode, setListMode] = useState(false);
   const [resultDraft, setResultDraft] = useState<ResultDraft | null>(null);
@@ -224,6 +273,9 @@ export function LadderScreen(props: Props) {
   const active = challengesNow.filter((item) => item.status === "open" || item.status === "accepted");
   const todayKey = amsterdamDate();
   const freshResults = matches.filter((match) => amsterdamDate(match.playedAt) === todayKey);
+  const tourneyFresh = props.matches.filter(
+    (match) => match.tournamentId && match.tournamentId === tourneyId && amsterdamDate(match.playedAt) === todayKey,
+  ).length;
 
   async function run(action: () => Promise<unknown> | unknown, success?: string) {
     try {
@@ -247,6 +299,13 @@ export function LadderScreen(props: Props) {
             <span className="text-xs font-semibold tracking-widest uppercase">Piramide</span>
           </Link>
           <h1 className="font-display mt-1 truncate text-4xl italic">{props.name}</h1>
+          <button
+            type="button"
+            className={cn("btn mt-2 h-9 min-h-0 px-3 text-sm", tourneyOn ? "btn-brass" : "btn-ghost")}
+            onClick={() => setTourneyOn((on) => !on)}
+          >
+            {tourneyOn ? "Terug naar de piramide" : "Toernooi"}
+          </button>
           {props.mode === "demo" ? (
             <p className="text-sm text-ivory-dim">Demo van de muur. Blijft op dit apparaat.</p>
           ) : null}
@@ -295,45 +354,89 @@ export function LadderScreen(props: Props) {
         role="tablist"
         aria-label="Onderdelen"
       >
-        <div className="mx-auto grid max-w-5xl grid-cols-5 gap-1">
-          {(
-            [
-              ["home", "Home"],
-              ["piramide", "Piramide"],
-              ["uitslagen", "Uitslagen"],
-              ["uitdagingen", "Uitdagingen"],
-              ["deelnemers", "Deelnemers"],
-            ] as const
-          ).map(([id, label]) => (
+        <div className={cn("mx-auto grid max-w-5xl gap-1", tourneyOn ? "grid-cols-3" : "grid-cols-5")}>
+          {(tourneyOn
+            ? ([
+                ["lijst", "Toernooien", ""],
+                ["deelnemers", "Deelnemers", ""],
+                ["uitslagen", "Uitslagen", tourneyFresh ? `${tourneyFresh} nieuw` : ""],
+              ] as const)
+            : ([
+                ["home", "Home", ""],
+                ["piramide", "Piramide", ""],
+                ["uitslagen", "Uitslagen", freshResults.length > 0 ? `${freshResults.length} nieuw` : ""],
+                ["uitdagingen", "Uitdagingen", active.length > 0 ? `${active.length} open` : ""],
+                ["deelnemers", "Deelnemers", ""],
+              ] as const)
+          ).map(([id, label, count]) => (
             <button
               key={id}
               type="button"
               role="tab"
-              aria-selected={tab === id}
-              onClick={() => setTab(id)}
-              className={cn("btn tab-tile", tab === id ? "btn-brass" : "btn-ghost")}
+              aria-selected={tourneyOn ? tourneyTab === id : tab === id}
+              onClick={() => {
+                if (tourneyOn) setTourneyTab(id as "lijst" | "deelnemers" | "uitslagen");
+                else setTab(id as Tab);
+              }}
+              className={cn("btn tab-tile flex-col", (tourneyOn ? tourneyTab === id : tab === id) ? "btn-brass" : "btn-ghost")}
             >
-              <span className="block">{label}</span>
-              {id === "uitdagingen" && active.length > 0 ? (
-                <span className="mt-1 block text-[0.65rem] underline decoration-current underline-offset-2">
-                  {active.length} open
-                </span>
-              ) : null}
-              {id === "uitslagen" && freshResults.length > 0 ? (
-                <span className="mt-1 block text-[0.65rem] underline decoration-current underline-offset-2">
-                  {freshResults.length} nieuw
-                </span>
-              ) : null}
+              <span className="tab-label">{label}</span>
+              <span className="tab-count">{count}</span>
             </button>
           ))}
         </div>
       </nav>
 
-      {tab === "home" ? (
-        <HomeTab matches={matches} challenges={active} players={players} onOpen={setTab} />
+      {tourneyOn && props.onCreateTournament && props.onSetTournamentPlayers && props.onTournamentResult ? (
+        <TournamentMode
+          players={players}
+          tournaments={tournaments}
+          matches={props.matches}
+          meId={meId}
+          tab={tourneyTab}
+          tournamentId={tourneyId}
+          onOpen={setTourneyId}
+          onTab={setTourneyTab}
+          onCreate={async (input) => {
+            try {
+              const id = await props.onCreateTournament!(input);
+              toast.success("Toernooi gestart.");
+              return id;
+            } catch (error) {
+              toast.error(errorText(error));
+              throw error;
+            }
+          }}
+          onSetPlayers={async (id, playerIds) => {
+            try {
+              await props.onSetTournamentPlayers!(id, playerIds);
+            } catch (error) {
+              toast.error(errorText(error));
+            }
+          }}
+          onResult={async (input) => {
+            try {
+              await props.onTournamentResult!(input);
+              toast.success("Uitslag telt alleen voor dit toernooi.");
+            } catch (error) {
+              toast.error(errorText(error));
+            }
+          }}
+        />
       ) : null}
 
-      {tab === "piramide" ? (
+      {!tourneyOn && tab === "home" ? (
+        <div className="flex flex-col gap-4">
+          {props.onGroupResult ? (
+            <button type="button" className="btn btn-brass w-full" onClick={() => setGroupOpen(true)}>
+              Nieuwe uitslag
+            </button>
+          ) : null}
+          <HomeTab matches={matches} challenges={active} players={players} onOpen={setTab} />
+        </div>
+      ) : null}
+
+      {!tourneyOn && tab === "piramide" ? (
         <>
           <div className="mb-4 flex flex-wrap justify-end gap-2">
             <button
@@ -413,10 +516,10 @@ export function LadderScreen(props: Props) {
                       ? (direction) => void run(() => props.onNudge?.(selected.id, direction))
                       : undefined
                   }
-                  onRemove={props.onRemove && isPyramidAdmin(me) ? () => setPendingRemove(selected) : undefined}
+                  onRemove={props.onRemove && isPyramidAdmin(realMe) ? () => setPendingRemove(selected) : undefined}
                 />
               </div>
-              <PlayerScores player={selected} matches={matches} eloChange={eloChange} />
+              <PlayerScores player={selected} players={players} matches={matches} eloChange={eloChange} />
               {me && me.id !== selected.id ? <Versus player={selected} me={me} matches={matches} /> : null}
             </div>
           ) : (
@@ -472,7 +575,7 @@ export function LadderScreen(props: Props) {
         </>
       ) : null}
 
-      {tab === "uitdagingen" ? (
+      {!tourneyOn && tab === "uitdagingen" ? (
         <ChallengeList
           challenges={challengesNow}
           players={players}
@@ -488,17 +591,17 @@ export function LadderScreen(props: Props) {
         />
       ) : null}
 
-      {tab === "uitslagen" ? (
+      {!tourneyOn && tab === "uitslagen" ? (
         <div className="flex flex-col gap-3">
           {props.onGroupResult ? (
-            <button type="button" className="btn btn-brass self-start" onClick={() => setGroupOpen(true)}>
+            <button type="button" className="btn btn-brass w-full" onClick={() => setGroupOpen(true)}>
               Nieuwe uitslag
             </button>
           ) : null}
           <MatchList
-            matches={matches}
+            matches={withCurrentNames(matches, players)}
             eloChange={eloChange}
-            onDelete={props.onDeleteResult && isPyramidAdmin(me) ? (match) => setPendingDelete(match) : undefined}
+            onDelete={props.onDeleteResult && isPyramidAdmin(realMe) ? (match) => setPendingDelete(match) : undefined}
             onEdit={
               props.onEditResult
                 ? (match) => {
@@ -524,7 +627,7 @@ export function LadderScreen(props: Props) {
               (match.sides?.length ?? 0) <= 2 &&
               (match.winnerId === meId ||
                 match.loserId === meId ||
-                isPyramidAdmin(me) ||
+                isPyramidAdmin(realMe) ||
                 props.amOwner ||
                 Boolean(me?.userId && match.recordedBy && match.recordedBy === me.userId))
             }
@@ -532,7 +635,7 @@ export function LadderScreen(props: Props) {
         </div>
       ) : null}
 
-      {tab === "deelnemers" ? (
+      {!tourneyOn && tab === "deelnemers" ? (
         <PlayersTab
           players={wall}
           bench={bench}
@@ -546,7 +649,7 @@ export function LadderScreen(props: Props) {
           }}
           amOwner={props.amOwner}
           onRestore={
-            props.onRestore && isPyramidAdmin(me)
+            props.onRestore && isPyramidAdmin(realMe)
               ? (id) => void run(() => props.onRestore?.(id), "Briefje hangt weer onderaan.")
               : undefined
           }
@@ -586,7 +689,7 @@ export function LadderScreen(props: Props) {
       <GroupResultDialog
         open={groupOpen}
         players={wall}
-        mustPlay={props.amOwner || isPyramidAdmin(me) ? null : meId}
+        mustPlay={props.amOwner || isPyramidAdmin(realMe) ? null : meId}
         onClose={() => setGroupOpen(false)}
         onSubmit={(input) => {
           if (!props.onGroupResult) return;
@@ -1005,14 +1108,16 @@ function ShareLadder({ name, code }: { name: string; code: string }) {
 
 function PlayerScores({
   player,
+  players,
   matches,
   eloChange,
 }: {
   player: Player;
+  players: Player[];
   matches: Match[];
   eloChange: Map<string, Map<string, number>>;
 }) {
-  const lines = playerResults(matches, player.id);
+  const lines = playerResults(withCurrentNames(matches, players), player.id);
   const wins = lines.filter((line) => line.result === "win").length;
   const losses = lines.filter((line) => line.result === "loss").length;
   const scored = lines.reduce((sum, line) => sum + line.mine, 0);
@@ -1667,7 +1772,7 @@ function ResultDialog({
     playedTime: string;
   }) => void;
 }) {
-  const [leftScore, setLeftScore] = useState(draft?.leftScore ?? 1);
+  const [leftScore, setLeftScore] = useState(draft?.leftScore ?? 0);
   const [rightScore, setRightScore] = useState(draft?.rightScore ?? 0);
   const [note, setNote] = useState(draft?.note ?? "");
   const [playedOn, setPlayedOn] = useState(draft?.playedOn || amsterdamDate());
@@ -1681,7 +1786,7 @@ function ResultDialog({
 
   useEffect(() => {
     if (!draft) return;
-    setLeftScore(draft.leftScore ?? 1);
+    setLeftScore(draft.leftScore ?? 0);
     setRightScore(draft.rightScore ?? 0);
     setNote(draft.note ?? "");
     setPlayedOn(draft.playedOn || amsterdamDate());
@@ -1731,6 +1836,8 @@ function ResultDialog({
     }
   }, [draft, left, right, leftScore, rightScore, players, wall, range]);
 
+  const undecided = !editing && leftScore === 0 && rightScore === 0;
+
   return (
     <Dialog.Root
       open={Boolean(draft)}
@@ -1743,55 +1850,58 @@ function ResultDialog({
         <Dialog.Content className="sheet">
           <Dialog.Title className="font-display text-3xl italic">{editing ? "Score wijzigen" : "Uitslag"}</Dialog.Title>
           <Dialog.Description className="mt-1 text-sm text-ink/70">
-            Eén partij is vaak 1–0. Gelijke score is gelijkspel: de briefjes blijven hangen.
+            Tik op wie gewonnen heeft. Een partij is meestal 1–0. De score kun je daarna nog aanpassen.
           </Dialog.Description>
           {left && draft && !draft.lockPair ? (
-            <label className="mt-4 flex flex-col gap-1 text-sm">
-              Tegenstander van {left.name}
-              <select
-                className="field-ink"
-                value={draft.rightId}
-                onChange={(event) => onChange({ ...draft, rightId: event.target.value })}
-              >
+            <div className="mt-4">
+              <p className="mb-2 text-sm">Tegen wie speelde {left.name}?</p>
+              <div className="grid grid-cols-2 gap-2">
                 {opponents.map((player) => (
-                  <option key={player.id} value={player.id}>
-                    {player.rank}. {player.name}
-                  </option>
+                  <button
+                    key={player.id}
+                    type="button"
+                    className={cn(
+                      "rounded-xl border px-3 py-3 text-left",
+                      draft.rightId === player.id ? "border-ink bg-ink text-ivory" : "border-ink/20",
+                    )}
+                    onClick={() => onChange({ ...draft, rightId: player.id })}
+                  >
+                    <span className="block text-xs opacity-70">Plek {player.rank}</span>
+                    <span className="font-display text-xl italic leading-tight">{player.name}</span>
+                  </button>
                 ))}
-              </select>
-            </label>
+              </div>
+            </div>
           ) : null}
-          <div className="mt-4 flex flex-col gap-3">
-            <Stepper label={left?.name ?? "Links"} value={leftScore} onChange={setLeftScore} />
-            <Stepper label={right?.name ?? "Rechts"} value={rightScore} onChange={setRightScore} />
-          </div>
-          <p className="mt-3 text-sm text-ink/80">
-            {preview
-              ? preview.draw
-                ? "Gelijkspel. De briefjes blijven hangen."
-                : preview.stipAwarded
-                  ? `${preview.winnerName} verdedigt de troon. +1 stip.`
-                  : preview.swapped
-                    ? `${preview.winnerName} en ${preview.loserName} wisselen van plaats.`
-                    : `${preview.winnerName} wint. De piramide blijft staan. De Elo wijzigt wel.`
-              : "Deze uitslag kan niet worden opgeslagen."}
-          </p>
-          <div className="mt-3 grid grid-cols-2 gap-2">
-            <label className="flex flex-col gap-1 text-sm">
-              Datum
-              <input
-                type="date"
-                className="field-ink"
-                value={playedOn}
-                max={amsterdamDate()}
-                onChange={(event) => setPlayedOn(event.target.value)}
+          {left && right ? (
+            <div className="mt-4">
+              <ScoreChooser
+                people={[
+                  { id: left.id, name: left.name },
+                  { id: right.id, name: right.name },
+                ]}
+                scores={{ [left.id]: leftScore, [right.id]: rightScore }}
+                onScores={(next) => {
+                  setLeftScore(next[left.id] ?? 0);
+                  setRightScore(next[right.id] ?? 0);
+                }}
               />
-            </label>
-            <label className="flex flex-col gap-1 text-sm">
-              Tijd
-              <input type="time" className="field-ink" value={playedTime} onChange={(event) => setPlayedTime(event.target.value)} />
-            </label>
-          </div>
+            </div>
+          ) : null}
+          <p className="mt-3 text-sm text-ink/80">
+            {undecided
+              ? "Tik op de winnaar, of kies gelijkspel."
+              : preview
+                ? preview.draw
+                  ? "Gelijkspel. De briefjes blijven hangen."
+                  : preview.stipAwarded
+                    ? `${preview.winnerName} verdedigt de troon. +1 stip.`
+                    : preview.swapped
+                      ? `${preview.winnerName} en ${preview.loserName} wisselen van plaats.`
+                      : `${preview.winnerName} wint. De piramide blijft staan. De Elo wijzigt wel.`
+                : "Deze uitslag kan niet worden opgeslagen."}
+          </p>
+          <WhenFields playedOn={playedOn} playedTime={playedTime} onDate={setPlayedOn} onTime={setPlayedTime} />
           <label className="mt-3 flex flex-col gap-1 text-sm">
             Notitie
             <input
@@ -1806,7 +1916,7 @@ function ResultDialog({
             <button
               type="button"
               className="btn btn-ink flex-1"
-              disabled={!preview || !draft}
+              disabled={!preview || !draft || undecided}
               onClick={() =>
                 draft &&
                 onSubmit({
@@ -1822,7 +1932,7 @@ function ResultDialog({
                 })
               }
             >
-              {editing ? "Score bijwerken" : "Vastleggen"}
+              {editing ? "Score bijwerken" : "Uitslag opslaan"}
             </button>
             <Dialog.Close type="button" className="btn btn-quiet">
               Terug
@@ -1849,19 +1959,27 @@ function GroupResultDialog({
 }) {
   const [picked, setPicked] = useState<string[]>([]);
   const [scores, setScores] = useState<Record<string, number>>({});
+  const [chosen, setChosen] = useState(false);
+  const [step, setStep] = useState<"who" | "score">("who");
+  const [multi, setMulti] = useState(false);
   const [note, setNote] = useState("");
   const [playedOn, setPlayedOn] = useState(amsterdamDate());
   const [playedTime, setPlayedTime] = useState(amsterdamTime());
-  const wall = players.filter((player) => isOnWall(player) && player.userId).sort((a, b) => a.rank - b.rank);
+  const wall = players
+    .filter((player) => isOnWall(player) && player.userId)
+    .sort((a, b) => (a.id === mustPlay ? -1 : b.id === mustPlay ? 1 : a.rank - b.rank));
 
   useEffect(() => {
     if (!open) return;
-    setPicked([]);
+    setPicked(mustPlay ? [mustPlay] : []);
     setScores({});
+    setChosen(false);
+    setStep("who");
+    setMulti(!mustPlay);
     setNote("");
     setPlayedOn(amsterdamDate());
     setPlayedTime(amsterdamTime());
-  }, [open]);
+  }, [open, mustPlay]);
   const sides = picked.map((id) => ({ id, score: scores[id] ?? 0 }));
   const missingSelf = Boolean(mustPlay && !picked.includes(mustPlay));
   const preview = useMemo(() => {
@@ -1874,20 +1992,38 @@ function GroupResultDialog({
   }, [players, picked, scores]);
 
   function toggle(id: string) {
+    if (id === mustPlay) return;
+    setChosen(false);
     setPicked((current) => (current.includes(id) ? current.filter((item) => item !== id) : [...current, id]));
     setScores((current) => ({ ...current, [id]: current[id] ?? 0 }));
   }
 
+  function playDuo(opponentId: string) {
+    if (!mustPlay) return;
+    setPicked([mustPlay, opponentId]);
+    setScores({ [mustPlay]: 0, [opponentId]: 0 });
+    setChosen(false);
+    setStep("score");
+  }
+
   const moved = preview?.places.filter((place) => place.rankBefore !== place.rankAfter) ?? [];
-  const hint = !preview
-    ? "Kies iedereen die meedeed, minstens twee."
-    : missingSelf
-      ? "Je moet zelf meedoen, of beheerder zijn."
-      : preview.draw
-        ? "Gelijkspel. De briefjes blijven hangen."
-        : moved.length === 0
-          ? "De piramide blijft staan."
-          : `${moved.map((place) => `${place.name} naar plek ${place.rankAfter}`).join(", ")}. Briefjes ertussen blijven hangen.`;
+  const hint = step === "who"
+    ? multi
+      ? "Kies iedereen die meedeed. Minstens twee."
+      : "Kies je tegenstander."
+    : !chosen
+      ? "Tik op wie gewonnen heeft, of kies gelijkspel."
+      : !preview
+        ? "Kies minstens twee spelers."
+        : missingSelf
+          ? "Je moet zelf meedoen, of beheerder zijn."
+          : preview.draw
+            ? "Gelijkspel. De briefjes blijven hangen."
+            : moved.length === 0
+              ? "De winnaar blijft op zijn plek. De Elo wijzigt wel."
+              : `${moved.map((place) => `${place.name} naar plek ${place.rankAfter}`).join(", ")}.`;
+  const playing = wall.filter((player) => picked.includes(player.id));
+  const others = wall.filter((player) => player.id !== mustPlay);
 
   return (
     <Dialog.Root
@@ -1900,104 +2036,233 @@ function GroupResultDialog({
         <Dialog.Overlay className="fixed inset-0 z-50 bg-felt-deep/80" />
         <Dialog.Content className="sheet">
           <Dialog.Title className="font-display text-3xl italic">Nieuwe uitslag</Dialog.Title>
-          <Dialog.Description className="mt-1 text-sm text-ink/70">
-            Meerdere spelers mogen meedoen. De hoogste score pakt de hoogste plek van de groep. Briefjes ertussen blijven
-            hangen.
-          </Dialog.Description>
-          <ul className="mt-4 flex max-h-72 flex-col gap-2 overflow-y-auto">
-            {wall.length === 0 ? (
-              <li className="text-sm text-ink/70">Nog geen actieve deelnemers.</li>
-            ) : null}
-            {wall.map((player) => {
-              const on = picked.includes(player.id);
-              return (
-                <li key={player.id} className="flex items-center gap-3">
-                  <label className="flex min-w-0 flex-1 items-center gap-2 text-sm">
-                    <input type="checkbox" checked={on} onChange={() => toggle(player.id)} />
-                    <span className="truncate">
-                      {player.rank}. {player.name}
-                    </span>
-                  </label>
-                  {on ? (
-                    <input
-                      type="number"
-                      min={0}
-                      max={15}
-                      inputMode="numeric"
-                      aria-label={`Score van ${player.name}`}
-                      className="field-ink w-16 text-center"
-                      value={scores[player.id] ?? 0}
-                      onChange={(event) =>
-                        setScores((current) => ({
-                          ...current,
-                          [player.id]: Math.max(0, Math.min(15, Number(event.target.value) || 0)),
-                        }))
-                      }
-                    />
-                  ) : null}
-                </li>
-              );
-            })}
-          </ul>
-          <p className="mt-3 text-sm text-ink/80">{hint}</p>
-          <div className="mt-3 grid grid-cols-2 gap-2">
-            <label className="flex flex-col gap-1 text-sm">
-              Datum
-              <input
-                type="date"
-                className="field-ink"
-                value={playedOn}
-                max={amsterdamDate()}
-                onChange={(event) => setPlayedOn(event.target.value)}
+          <Dialog.Description className="mt-1 text-sm text-ink/70">{hint}</Dialog.Description>
+          {step === "who" ? (
+            <div className="mt-4 flex flex-col gap-3">
+              {wall.length === 0 ? <p className="text-sm text-ink/70">Nog geen actieve deelnemers.</p> : null}
+              {!multi && mustPlay ? (
+                <>
+                  <div className="grid grid-cols-2 gap-2">
+                    {others.map((player) => (
+                      <button
+                        key={player.id}
+                        type="button"
+                        className="rounded-xl border border-ink/20 px-3 py-3 text-left"
+                        onClick={() => playDuo(player.id)}
+                      >
+                        <span className="block text-xs text-ink/50">Plek {player.rank}</span>
+                        <span className="font-display text-xl italic leading-tight">{player.name}</span>
+                      </button>
+                    ))}
+                  </div>
+                  <button type="button" className="btn btn-quiet" onClick={() => setMulti(true)}>
+                    Meer dan twee spelers
+                  </button>
+                </>
+              ) : (
+                <>
+                  <div className="grid grid-cols-2 gap-2">
+                    {wall.map((player) => {
+                      const on = picked.includes(player.id);
+                      const locked = player.id === mustPlay;
+                      return (
+                        <button
+                          key={player.id}
+                          type="button"
+                          aria-pressed={on}
+                          className={cn(
+                            "rounded-xl border px-3 py-3 text-left",
+                            on ? "border-ink bg-ink text-ivory" : "border-ink/20",
+                          )}
+                          onClick={() => toggle(player.id)}
+                        >
+                          <span className="block text-xs opacity-70">
+                            {locked ? "Jij" : `Plek ${player.rank}`}
+                          </span>
+                          <span className="font-display text-xl italic leading-tight">{player.name}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="flex gap-2">
+                    {mustPlay ? (
+                      <button type="button" className="btn btn-quiet" onClick={() => setMulti(false)}>
+                        Eén tegenstander
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      className="btn btn-ink flex-1"
+                      disabled={picked.length < 2}
+                      onClick={() => {
+                        setScores(Object.fromEntries(picked.map((id) => [id, 0])));
+                        setChosen(false);
+                        setStep("score");
+                      }}
+                    >
+                      Verder
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+          ) : (
+            <div className="mt-4 flex flex-col gap-3">
+              <ScoreChooser
+                people={playing.map((player) => ({ id: player.id, name: player.name }))}
+                scores={scores}
+                onScores={(next) => {
+                  setScores(next);
+                  setChosen(true);
+                }}
               />
-            </label>
-            <label className="flex flex-col gap-1 text-sm">
-              Tijd
-              <input type="time" className="field-ink" value={playedTime} onChange={(event) => setPlayedTime(event.target.value)} />
-            </label>
-          </div>
-          <label className="mt-3 flex flex-col gap-1 text-sm">
-            Notitie
-            <input
-              className="field-ink"
-              value={note}
-              maxLength={140}
-              onChange={(event) => setNote(event.target.value)}
-              placeholder="Optioneel"
-            />
-          </label>
-          <div className="mt-4 flex gap-2">
-            <button
-              type="button"
-              className="btn btn-ink flex-1"
-              disabled={!preview || missingSelf}
-              onClick={() => onSubmit({ sides, note, playedOn, playedTime })}
-            >
-              Vastleggen
-            </button>
-            <Dialog.Close type="button" className="btn btn-quiet">
-              Terug
+              <WhenFields playedOn={playedOn} playedTime={playedTime} onDate={setPlayedOn} onTime={setPlayedTime} />
+              <label className="flex flex-col gap-1 text-sm">
+                Notitie
+                <input
+                  className="field-ink"
+                  value={note}
+                  maxLength={140}
+                  onChange={(event) => setNote(event.target.value)}
+                  placeholder="Optioneel"
+                />
+              </label>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  className="btn btn-ink flex-1"
+                  disabled={!preview || !chosen || missingSelf}
+                  onClick={() => onSubmit({ sides, note, playedOn, playedTime })}
+                >
+                  Uitslag opslaan
+                </button>
+                <button type="button" className="btn btn-quiet" onClick={() => setStep("who")}>
+                  Terug
+                </button>
+              </div>
+            </div>
+          )}
+          {step === "who" ? (
+            <Dialog.Close type="button" className="btn btn-quiet mt-4">
+              Sluiten
             </Dialog.Close>
-          </div>
+          ) : null}
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>
   );
 }
 
-function Stepper({ label, value, onChange }: { label: string; value: number; onChange: (value: number) => void }) {
+function ScoreChooser({
+  people,
+  scores,
+  onScores,
+}: {
+  people: { id: string; name: string }[];
+  scores: Record<string, number>;
+  onScores: (next: Record<string, number>) => void;
+}) {
+  const ids = people.map((person) => person.id);
+  const top = Math.max(0, ...ids.map((id) => scores[id] ?? 0));
+  const leaders = ids.filter((id) => (scores[id] ?? 0) === top);
+  const draw = leaders.length !== 1 || top === 0;
   return (
-    <div className="flex items-center justify-between gap-3">
-      <span className="font-display text-lg leading-tight italic">{label}</span>
-      <div className="flex items-center gap-2">
-        <button type="button" className="btn btn-quiet size-11 px-0" onClick={() => onChange(Math.max(0, value - 1))} aria-label={`${label} minder`}>
-          <Minus className="size-4" />
-        </button>
-        <span className="w-6 text-center font-display text-3xl tabular-nums">{value}</span>
-        <button type="button" className="btn btn-quiet size-11 px-0" onClick={() => onChange(Math.min(15, value + 1))} aria-label={`${label} meer`}>
-          <Plus className="size-4" />
-        </button>
+    <div className="flex flex-col gap-3">
+      <p className="text-sm font-medium">Wie heeft gewonnen?</p>
+      <div className={cn("grid gap-2", people.length > 2 ? "grid-cols-1" : "grid-cols-2")}>
+        {people.map((person) => {
+          const value = scores[person.id] ?? 0;
+          const won = !draw && leaders[0] === person.id;
+          return (
+            <div
+              key={person.id}
+              className={cn("rounded-xl border p-3", won ? "border-ink bg-ink text-ivory" : "border-ink/20")}
+            >
+              <button type="button" className="w-full text-left" onClick={() => onScores(awardWin(ids, person.id))}>
+                <span className="block text-xs tracking-wide uppercase opacity-70">
+                  {won ? "Gewonnen" : draw && top > 0 ? "Gelijk" : "Tik om te winnen"}
+                </span>
+                <span className="font-display block text-2xl italic leading-tight">{person.name}</span>
+              </button>
+              <div className="mt-2 flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  className={cn(
+                    "flex size-11 items-center justify-center rounded-lg border",
+                    won ? "border-ivory/40" : "border-ink/20",
+                  )}
+                  aria-label={`${person.name} minder`}
+                  onClick={() => onScores({ ...scores, [person.id]: Math.max(0, value - 1) })}
+                >
+                  <Minus className="size-4" />
+                </button>
+                <span className="font-display text-3xl tabular-nums">{value}</span>
+                <button
+                  type="button"
+                  className={cn(
+                    "flex size-11 items-center justify-center rounded-lg border",
+                    won ? "border-ivory/40" : "border-ink/20",
+                  )}
+                  aria-label={`${person.name} meer`}
+                  onClick={() => onScores({ ...scores, [person.id]: Math.min(15, value + 1) })}
+                >
+                  <Plus className="size-4" />
+                </button>
+              </div>
+            </div>
+          );
+        })}
       </div>
+      <button
+        type="button"
+        className={cn("btn", draw && top > 0 ? "btn-ink" : "btn-quiet")}
+        onClick={() => onScores(awardDraw(ids))}
+      >
+        Gelijkspel
+      </button>
     </div>
   );
+}
+
+function WhenFields({
+  playedOn,
+  playedTime,
+  onDate,
+  onTime,
+}: {
+  playedOn: string;
+  playedTime: string;
+  onDate: (value: string) => void;
+  onTime: (value: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const today = amsterdamDate();
+  const label = playedOn === today ? `Vandaag · ${playedTime}` : `${fmtPlainDate(playedOn)} · ${playedTime}`;
+  return (
+    <div>
+      <button type="button" className="text-sm text-ink/70 underline decoration-ink/30 underline-offset-2" onClick={() => setOpen((value) => !value)}>
+        {label}
+      </button>
+      {open ? (
+        <div className="mt-2 grid grid-cols-2 gap-2">
+          <label className="flex flex-col gap-1 text-sm">
+            Datum
+            <input type="date" className="field-ink" value={playedOn} max={today} onChange={(event) => onDate(event.target.value)} />
+          </label>
+          <label className="flex flex-col gap-1 text-sm">
+            Tijd
+            <input type="time" className="field-ink" value={playedTime} onChange={(event) => onTime(event.target.value)} />
+          </label>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function awardWin(ids: string[], winnerId: string) {
+  return Object.fromEntries(ids.map((id) => [id, id === winnerId ? 1 : 0]));
+}
+
+function awardDraw(ids: string[]) {
+  return Object.fromEntries(ids.map((id) => [id, 1]));
 }

@@ -6,25 +6,33 @@ import { toast } from "sonner";
 import { authEnabled, GROK_PROVIDERS, signIn, signOut } from "@/lib/auth/client";
 import { hasGateSessionMarker } from "@/lib/auth/gate-session-marker";
 import { useCurrentUserState } from "@/lib/auth/use-current-user";
-import { getLadder, listMyLadders, renameMe, setAvailability, setNoteColor, setNotifyEmail, databaseStatus, exportLadderBackup, restoreLadderBackup } from "@/lib/pyramid/api";
+import { getLadder, listMyLadders, renameMe, setAvailability, setNoteColor, setNotifyEmail, setPrivacy, databaseStatus, exportLadderBackup, restoreLadderBackup } from "@/lib/pyramid/api";
 import { cn } from "@/lib/cn";
 import { NOTE_BG, NOTE_LABEL } from "@/lib/pyramid/notes";
 import { NOTE_COLORS, type Challenge, type Match, type NoteColor, type Player, type Slot } from "@/lib/pyramid/types";
-import { pyramidStats, headToHead } from "@/lib/pyramid/stats";
+import { headToHead } from "@/lib/pyramid/stats";
 import { isOnWall } from "@/lib/pyramid/rules";
 import { fmtWhen } from "@/lib/pyramid/format";
-import { StatsPanel } from "./stats-panel";
+import { FilteredStats } from "./stats-panel";
 import { TimesBoard } from "./times-board";
 import { useDemoStore } from "@/lib/pyramid/demo-store";
 import type { LadderSummary } from "@/lib/pyramid/types";
 import { AvailabilityForm } from "./availability-form";
 import { CreateForm } from "./create-form";
 import { ELO_K, ELO_START, eloDeltas, fmtEloDelta } from "@/lib/pyramid/elo";
+import { overviewName } from "@/lib/pyramid/privacy";
+import { useHasGuest } from "@/lib/pyramid/guest";
 import { VERSION, RELEASES } from "@/lib/pyramid/version";
 
 type View = "main" | "create" | "settings" | "stats" | "h2h" | "tijden" | "info" | "regels" | "versie";
 
 const subscribeNothing = () => () => {};
+
+let openStats: (() => void) | null = null;
+
+export function openStatistics() {
+  openStats?.();
+}
 
 function errorText(error: unknown) {
   if (error instanceof Error && error.message) return error.message;
@@ -40,10 +48,22 @@ export function AppMenu() {
   const [view, setView] = useState<View>("main");
   const [signingOut, setSigningOut] = useState(false);
   const signedIn = Boolean(user && !user.isDevFallback);
+  const guest = useHasGuest();
+  const playing = signedIn || guest;
   const ladderId = pathname.match(/^\/ladder\/([^/]+)/)?.[1] ?? null;
   const demo = pathname === "/demo" || pathname.startsWith("/demo/");
   const gateSession = useSyncExternalStore(subscribeNothing, hasGateSessionMarker, () => false);
   const showSignOut = signedIn && authEnabled && !gateSession;
+
+  useEffect(() => {
+    openStats = () => {
+      setView("stats");
+      setOpen(true);
+    };
+    return () => {
+      openStats = null;
+    };
+  }, []);
 
   function close() {
     setOpen(false);
@@ -55,7 +75,7 @@ export function AppMenu() {
       open={open}
       onOpenChange={(next) => {
         setOpen(next);
-        if (next) setView("main");
+        if (!next) setView("main");
       }}
     >
       <Dialog.Trigger asChild>
@@ -157,10 +177,10 @@ export function AppMenu() {
               <SignedOutNote />
             )
           ) : null}
-          {view === "settings" ? <SettingsBody demo={demo} ladderId={ladderId} signedIn={signedIn} /> : null}
-          {view === "stats" ? <StatsBody demo={demo} ladderId={ladderId} signedIn={signedIn} /> : null}
-          {view === "h2h" ? <HeadToHead demo={demo} ladderId={ladderId} signedIn={signedIn} /> : null}
-          {view === "tijden" ? <TimesBody demo={demo} ladderId={ladderId} signedIn={signedIn} /> : null}
+          {view === "settings" ? <SettingsBody demo={demo} ladderId={ladderId} signedIn={playing} /> : null}
+          {view === "stats" ? <StatsBody demo={demo} ladderId={ladderId} signedIn={playing} /> : null}
+          {view === "h2h" ? <HeadToHead demo={demo} ladderId={ladderId} signedIn={playing} /> : null}
+          {view === "tijden" ? <TimesBody demo={demo} ladderId={ladderId} signedIn={playing} /> : null}
           {view === "info" ? <InfoBody /> : null}
           {view === "regels" ? <RulesBody /> : null}
           {view === "versie" ? <VersionBody /> : null}
@@ -237,7 +257,7 @@ function InfoBody() {
       "Elo bij een groep",
       `Bij meer dan twee spelers vergelijken we elk paar op score. De factor ${ELO_K} delen we door het aantal spelers min één, zodat een grote partij ongeveer even zwaar weegt als een gewone. Vrij spelen telt mee voor de Elo, niet voor de piramide. Een gewijzigde score herberekent de rating.`,
     ],
-    ["Deelnemen", "Deel de link, bijvoorbeeld via WhatsApp. De ontvanger opent hem, logt in en koppelt een naam. Met de code kan dat ook."],
+    ["Deelnemen", "Deel de link of de code. De ander kiest een briefje en speelt meteen mee, zonder account. Het briefje blijft op dat apparaat staan."],
     ["Tijden", "Zet wanneer je kunt spelen. Meerdere tijden op dezelfde dag mag."],
     ["Accepteren", "Alleen degene die uitgedaagd is, kan de uitdaging aannemen of afwijzen."],
   ];
@@ -427,12 +447,12 @@ function StatsBody({
   }, [demo, ladderId, signedIn]);
 
   if (demo) {
-    return <StatsPanel stats={pyramidStats(demoPlayers, demoMatches)} />;
+    return <FilteredStats players={demoPlayers} matches={demoMatches} />;
   }
   if (error) return <p className="text-sm text-brass">{error}</p>;
   if (!live || !matches) return <div className="panel h-24 animate-pulse" />;
   if (!ladderId && !signedIn) return <p className="text-sm text-ivory-dim">Open een piramide om de statistieken te zien.</p>;
-  return <StatsPanel stats={pyramidStats(live, matches)} />;
+  return <FilteredStats players={live} matches={matches} />;
 }
 
 function TimesBody({
@@ -498,6 +518,7 @@ function DemoSettings() {
         onRename={(name) => useDemoStore.getState().rename(name)}
         onEmail={(email) => useDemoStore.getState().setEmail(email)}
         onColor={(color) => useDemoStore.getState().setNote(color)}
+        onPrivacy={(patch) => useDemoStore.getState().setPrivacy(patch)}
         onAvailability={(slots) => useDemoStore.getState().setAvailability(slots)}
       />
       <Fold title="Backup">
@@ -578,7 +599,7 @@ function LiveSettings({ ladderId }: { ladderId: string | null }) {
       ) : null}
       {player ? (
         <PlayerSettings
-          key={`${player.id}:${player.name}:${player.note}:${player.email ?? ""}:${player.availability.map((slot) => `${slot.day}-${slot.startMin}`).join(",")}`}
+          key={`${player.id}:${player.name}:${player.note}:${player.anonymous}:${player.anonymousResults}:${player.email ?? ""}:${player.availability.map((slot) => `${slot.day}-${slot.startMin}`).join(",")}`}
           player={player}
           onRename={async (name) => {
             await renameMe({ data: { ladderId: activeId, name } });
@@ -592,6 +613,15 @@ function LiveSettings({ ladderId }: { ladderId: string | null }) {
           onColor={async (color) => {
             await setNoteColor({ data: { ladderId: activeId, color } });
             setPlayer({ ...player, note: color });
+            window.dispatchEvent(new Event("piramide-refresh"));
+          }}
+          onPrivacy={async (patch) => {
+            const next = {
+              anonymous: patch.anonymous ?? player.anonymous ?? false,
+              anonymousResults: patch.anonymousResults ?? player.anonymousResults ?? false,
+            };
+            await setPrivacy({ data: { ladderId: activeId, ...next } });
+            setPlayer({ ...player, ...next });
             window.dispatchEvent(new Event("piramide-refresh"));
           }}
           onAvailability={async (slots) => {
@@ -622,12 +652,14 @@ function PlayerSettings({
   onRename,
   onEmail,
   onColor,
+  onPrivacy,
   onAvailability,
 }: {
   player: Player;
   onRename: (name: string) => void | Promise<void>;
   onEmail: (email: string) => void | Promise<void>;
   onColor: (color: NoteColor) => void | Promise<void>;
+  onPrivacy: (patch: { anonymous?: boolean; anonymousResults?: boolean }) => void | Promise<void>;
   onAvailability: (slots: Slot[]) => void | Promise<void>;
 }) {
   const [name, setName] = useState(player.name);
@@ -688,6 +720,32 @@ function PlayerSettings({
             Bewaren
           </button>
         </form>
+      </Fold>
+      <Fold title="Anoniem">
+        <div className="flex flex-col gap-3">
+          <p className="text-sm text-ivory-dim">
+            Anderen zien je dan als {overviewName({ ...player, anonymous: true })}. Jij herkent je briefje aan het label Jij.
+          </p>
+          <button
+            type="button"
+            aria-pressed={Boolean(player.anonymous)}
+            className={cn("btn self-start", player.anonymous ? "btn-brass" : "btn-ghost")}
+            onClick={() => void onPrivacy({ anonymous: !player.anonymous })}
+          >
+            {player.anonymous ? "Anoniem meedoen staat aan" : "Anoniem meedoen"}
+          </button>
+          <p className="text-sm text-ivory-dim">
+            Alleen je uitslagen en statistieken verbergen je naam. De piramide blijft je echte naam tonen.
+          </p>
+          <button
+            type="button"
+            aria-pressed={Boolean(player.anonymousResults)}
+            className={cn("btn self-start", player.anonymousResults ? "btn-brass" : "btn-ghost")}
+            onClick={() => void onPrivacy({ anonymousResults: !player.anonymousResults })}
+          >
+            {player.anonymousResults ? "Uitslagen anoniem staat aan" : "Uitslagen anoniem"}
+          </button>
+        </div>
       </Fold>
       <Fold title="Kleur van je briefje">
         <div className="flex flex-wrap gap-2">

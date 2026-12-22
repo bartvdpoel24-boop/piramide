@@ -9,6 +9,9 @@ import {
   nudgeLadderPlayer,
   recordResult,
   recordGroupResult,
+  recordTournamentResult,
+  createTournament,
+  setTournamentPlayers,
   editResult,
   deleteResult,
   removeLadderPlayer,
@@ -20,6 +23,7 @@ import type { LadderSnapshot } from "@/lib/pyramid/types";
 import { LadderScreen } from "@/components/pyramid/ladder-screen";
 import { Shell } from "@/components/pyramid/shell";
 import { setBoot } from "@/lib/pyramid/boot";
+import { useHasGuest } from "@/lib/pyramid/guest";
 
 export const Route = createFileRoute("/ladder/$id")({ component: LiveLadder });
 
@@ -32,6 +36,9 @@ function errorText(error: unknown) {
 function LiveLadder() {
   const { id } = Route.useParams();
   const { user, isPending } = useCurrentUserState();
+  const guest = useHasGuest();
+  const [checked, setChecked] = useState(false);
+  const allowed = Boolean(user) || guest;
   const [data, setData] = useState<LadderSnapshot | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -42,7 +49,11 @@ function LiveLadder() {
   }, [id]);
 
   useEffect(() => {
-    if (isPending || !user) return;
+    setChecked(true);
+  }, []);
+
+  useEffect(() => {
+    if (isPending || !checked || !allowed) return;
     let active = true;
     const refresh = () => {
       getLadder({ data: id })
@@ -59,20 +70,20 @@ function LiveLadder() {
       active = false;
       window.removeEventListener("piramide-refresh", refresh);
     };
-  }, [id, isPending, user]);
+  }, [allowed, checked, id, isPending]);
 
   useEffect(() => {
-    if (data || error || (!isPending && !user)) setBoot({ progress: 100, ready: true });
-  }, [data, error, isPending, user]);
+    if (data || error || (checked && !isPending && !allowed)) setBoot({ progress: 100, ready: true });
+  }, [allowed, checked, data, error, isPending]);
 
-  if (isPending || (user && !data && !error)) {
+  if (!checked || isPending || (allowed && !data && !error)) {
     return (
       <Shell>
         <div className="panel h-48 animate-pulse" />
       </Shell>
     );
   }
-  if (!user) return <RedirectToSignIn />;
+  if (!allowed) return <RedirectToSignIn />;
   if (error || !data) {
     return (
       <Shell>
@@ -96,6 +107,20 @@ function LiveLadder() {
       players={data.players}
       challenges={data.challenges}
       matches={data.matches}
+      tournaments={data.tournaments}
+      onCreateTournament={async (input) => {
+        const created = await createTournament({ data: { ladderId: id, ...input } });
+        await load();
+        return created.id;
+      }}
+      onSetTournamentPlayers={async (tournamentId, playerIds) => {
+        await setTournamentPlayers({ data: { ladderId: id, tournamentId, playerIds } });
+        await load();
+      }}
+      onTournamentResult={async (input) => {
+        await recordTournamentResult({ data: { ladderId: id, ...input } });
+        await load();
+      }}
       onChallenge={async (input) => {
         const result = await createChallenge({ data: { ladderId: id, ...input } });
         await load();

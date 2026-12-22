@@ -8,6 +8,80 @@ export type Release = {
 
 export const RELEASES: Release[] = [
   {
+    version: 46,
+    date: "2026-12-22",
+    notes: ["Kwetsbaarheden in de bouwtools opgelost, waaronder een kritieke in de ontwikkelserver."],
+  },
+  {
+    version: 45,
+    date: "2026-12-14",
+    notes: ["Op Home staat wie zich nieuw heeft aangemeld, boven de uitdagingen."],
+  },
+  {
+    version: 44,
+    date: "2026-12-12",
+    notes: ["Kritieke kwetsbaarheid in een ontwikkeltool opgelost."],
+  },
+  {
+    version: 43,
+    date: "2026-12-11",
+    notes: ["Deelnemers doen mee met een code, zonder in te loggen. Het briefje blijft op dat apparaat."],
+  },
+  {
+    version: 42,
+    date: "2026-12-02",
+    notes: ["Bij het openen klinkt een afstoot."],
+  },
+  {
+    version: 41,
+    date: "2026-12-02",
+    notes: [
+      "In de instellingen kun je anoniem meedoen. Je naam wordt dan **** en een vast nummer.",
+      "Uitslagen kunnen apart anoniem, terwijl de piramide je naam houdt.",
+    ],
+  },
+  {
+    version: 40,
+    date: "2026-11-30",
+    notes: [
+      "Bij de statistieken kies je welke week, maand of jaar, met vorige, volgende en een lijst.",
+      "Uitslagen tonen de naam uit de instellingen, niet een oude naam.",
+    ],
+  },
+  {
+    version: 39,
+    date: "2026-11-30",
+    notes: ["De statistieken filteren op deze week, deze maand of dit jaar."],
+  },
+  {
+    version: 38,
+    date: "2026-11-30",
+    notes: ["De statistieken tonen wie de meeste verschillende tegenstanders had."],
+  },
+  {
+    version: 37,
+    date: "2026-11-30",
+    notes: ["De statistieken tonen wie het vaakst tegen wie speelt."],
+  },
+  {
+    version: 36,
+    date: "2026-11-26",
+    notes: [
+      "Het aantal nieuwe uitslagen staat op de regel onder de knop.",
+      "Een toernooi heeft eigen deelnemers en uitslagen, los van de piramide.",
+    ],
+  },
+  {
+    version: 35,
+    date: "2026-11-25",
+    notes: ["1 nieuw staat gecentreerd onder het tablabel."],
+  },
+  {
+    version: 34,
+    date: "2026-11-25",
+    notes: ["De achtergrond volgt het seizoen en het weer waar je bent."],
+  },
+  {
     version: 33,
     date: "2026-11-22",
     notes: ["CVE in minimatch (typescript-eslint) is bijgewerkt."],
